@@ -1,5 +1,5 @@
 #!/bin/bash
-# Top War bot control. Usage: ./tw {start|stop|restart|pause|resume|status|log|chrome|once}
+# Top War bot control. Usage: ./tw {start|stop|toggle|restart|pause|resume|status|log|chrome|once}
 D="$(cd "$(dirname "$0")" && pwd)"
 PY="$D/.venv/bin/python"
 PORT=9333
@@ -40,5 +40,13 @@ case "$1" in
     else echo "bot: not running"; fi
     tail -5 "$D/bot.log" ;;
   log) tail -f "$D/bot.log" ;;
-  *) echo "usage: $0 {start|stop|restart|pause|resume|status|log|chrome|once}"; exit 1 ;;
+  toggle)
+    if [ -n "$(bot_pid)" ]; then
+      "$0" stop >/dev/null; msg="挂机已停止，可以自己玩了"
+    else
+      "$0" start >/dev/null; msg="挂机已开启"
+    fi
+    osascript -e "display notification \"$msg\" with title \"Top War 挂机\""
+    echo "$msg" ;;
+  *) echo "usage: $0 {start|stop|toggle|restart|pause|resume|status|log|chrome|once}"; exit 1 ;;
 esac

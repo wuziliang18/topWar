@@ -2,6 +2,7 @@
 import os, re, time, logging, cv2, numpy as np
 from cdp import Page
 from ocr import ocr
+from pairs import find_pairs
 
 D = os.path.dirname(os.path.abspath(__file__))
 TMP = os.path.join(D, "_ocr.png")
@@ -201,7 +202,10 @@ class Bot:
     def at_base(self, img=None):
         img = self.shot() if img is None else img
         words = text(img, (560, 760, 1040, 830))
-        return any(t.strip() == "建造" and x < 700 for t, x, _ in words)
+        if not any(t.strip() == "建造" and x < 700 for t, x, _ in words):
+            return False
+        # a dimmed overlay popup still shows the build button underneath
+        return not (find(img, T["x"], 0.8) or find(img, T["x2"], 0.8) or find(img, T["back"], 0.8))
 
     def title(self, img=None):
         img = self.shot() if img is None else img
@@ -374,8 +378,23 @@ class Bot:
         time.sleep(0.4)
         c("Input.dispatchMouseEvent", type="mouseReleased", x=b[0], y=b[1], button="left", clickCount=1)
 
+    def zoom_fix(self):
+        """Keep the map zoom near the one the templates were cut at (flask bubble ~30px)."""
+        for _ in range(4):
+            img = self.shot()
+            hits = find3(img, T["flask"], 0.68)
+            if not hits:
+                return
+            if 1.2 <= LAST_SCALE <= 1.45:
+                return
+            dy = -120 if LAST_SCALE < 1.2 else 120
+            x, y = hits[0][0], hits[0][1]
+            self.p.call("Input.dispatchMouseEvent", type="mouseWheel", x=x, y=y, deltaX=0, deltaY=dy)
+            time.sleep(1.0)
+
     def recenter(self, target=(820, 560)):
         """Pan so the HQ flask bubble sits at target; the camera drifts after task claims."""
+        self.zoom_fix()
         for _ in range(4):
             hit = find(self.shot(), T["flask"], 0.68)
             if not hit:
@@ -391,6 +410,32 @@ class Bot:
             self.slow_drag((sx, sy), (sx + dx, sy + dy))
             time.sleep(1.2)
         return True
+
+    def merge_lookalikes(self, max_merges=8):
+        """Template-free: any two identical things on grass get merged. A pair that does not merge is skipped."""
+        failed, done = [], 0
+        for _ in range(max_merges + 4):
+            if done >= max_merges:
+                break
+            self.collect()
+            img = self.shot()
+            pairs = [(sc, a, b) for sc, a, b in find_pairs(img, on_map)
+                     if all(abs(a[0] - fa[0]) > 25 or abs(a[1] - fa[1]) > 25 for fa in failed)]
+            if not pairs:
+                break
+            sc, a, b = pairs[0]
+            self.click(*a, wait=0.8)
+            self.slow_drag(a, b)
+            time.sleep(2)
+            self.close_popups()
+            after = find_pairs(self.shot(), on_map)
+            if any(abs(a[0] - x[1][0]) < 15 and abs(a[1] - x[1][1]) < 15 for x in after):
+                failed.append(a)
+                log(f"lookalike {a}->{b} did not merge")
+            else:
+                done += 1
+                log(f"lookalike merge {a}->{b} ({sc:.2f})")
+        return done
 
     def merge_units(self, max_merges=10):
         """Units and other buildings: tpl_u_*.png; any template with 2+ copies on screen gets a pair merged."""
@@ -498,6 +543,35 @@ class Bot:
         finally:
             self.deadline = None
 
+    def train(self, per_factory=4):
+        """Select each factory, press the train icon (right of the paid-offer icon) a few times. Costs gold only."""
+        offer = cv2.imread(os.path.join(D, "tpl_offer.png"))
+        img = self.shot()
+        factories = []
+        for f in sorted(os.listdir(D)):
+            if f.startswith("tpl_fac_") or f == "tpl_u_factory.png":
+                for x, y, _ in find3(img, cv2.imread(os.path.join(D, f)), 0.8, gap=30):
+                    if on_map(x, y) and all(abs(x - a) > 30 or abs(y - b) > 30 for a, b in factories):
+                        factories.append((x, y))
+        made = 0
+        for fx, fy in factories:
+            near = []
+            for _ in range(2):              # a tap on an already selected factory deselects it
+                self.click(fx, fy - 3, wait=1.2)
+                img = self.shot()
+                near = [(x, y) for x, y, _ in find3(img, offer, 0.8) if abs(x - fx) < 90 and fy - 90 < y < fy]
+                if near:
+                    break
+            if not near:
+                continue
+            ox, oy = near[0]
+            tx = ox + round(45 * LAST_SCALE)
+            for _ in range(per_factory):
+                self.click(tx, oy, wait=1.0)
+                made += 1
+        if made:
+            log(f"train: {made} presses on {len(factories)} factories")
+
     def merge_mines(self):
         for _ in range(8):
             if not self.merge():
@@ -517,7 +591,9 @@ class Bot:
         for name, fn in (("recenter", self.recenter), ("collect", self.collect),
                          ("tasks", self.claim_tasks), ("tech", self.tech),
                          ("radar", self.radar), ("red dots", self.red_dot_sweep),
+                         ("recenter", self.recenter), ("train", self.train),
                          ("recenter", self.recenter), ("merge units", self.merge_units),
+                         ("merge lookalikes", self.merge_lookalikes),
                          ("recenter", self.recenter), ("merge mines", self.merge_mines)):
             self.run_step(name, fn)
 
