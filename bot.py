@@ -345,6 +345,89 @@ class Bot:
                     self.click(800, 150, wait=2)
                 pulls += 1
         log(f"hero recruit: {pulls} free pulls")
+        for _ in range(3):                     # recruit page, then hero list: back out of both
+            if self.at_base():
+                break
+            self.click(615, 88, wait=1.5)
+        self.close_popups()
+
+    def _use_dotted_items(self, per_item):
+        used, done = 0, []
+        for _ in range(6):
+            dots = [d for d in red_dots(self.shot(), (590, 200, 1010, 560))
+                    if all(abs(d[0] - e[0]) > 20 or abs(d[1] - e[1]) > 20 for e in done)]
+            if not dots:
+                break
+            dx, dy = dots[0]
+            done.append(dots[0])
+            self.click(dx - 28, dy + 26, wait=1.5)
+            name = "".join(t for t, _, _ in text(self.shot(), (590, 580, 900, 610)))
+            if "芯片" in name:                    # 技能芯片 is exchanged elsewhere; 使用 does nothing
+                continue
+            for _ in range(per_item):
+                img = self.shot()
+                # selection jumps to the next item once one runs out: only keep using the dotted one
+                if "".join(t for t, _, _ in text(img, (590, 580, 900, 610))) != name or \
+                        not any(t == "使用" for t, _, _ in text(img, (700, 760, 900, 810))):
+                    break
+                self.click(800, 785, wait=2)
+                self.click(800, 110, wait=1.5)     # close 恭喜获得 by tapping the title bar
+                used += 1
+            log(f"bag: used {name}")
+        return used
+
+    def use_bag_items(self, per_item=10):
+        """Backpack: items with a red dot (boxes, chips) are used, up to per_item each per cycle."""
+        self.click(1556, 703, wait=2.5)
+        if not any("背包" in t for t, _, _ in text(self.shot(), (700, 70, 900, 110))):
+            log("bag: did not open")
+            return self.close_popups()
+        used = 0
+        for tab in [None] + [(x - 32, y + 18) for x, y in red_dots(self.shot(), (590, 120, 1010, 140))]:
+            if tab:
+                self.click(*tab, wait=2)
+            used += self._use_dotted_items(per_item)
+        log(f"bag: used {used} items")
+        self.close_popups()
+
+    def press_word(self, words, box=(560, 560, 1040, 829), wait=2):
+        hit = [(x, y) for t, x, y in text(self.shot(), box) if any(w in t for w in words)]
+        if hit:
+            self.click(*hit[0], wait=wait)
+        return bool(hit)
+
+    def alliance(self):
+        """联盟帮助 帮助全部, 联盟礼物 一键领取. The alliance shop is never opened."""
+        done = []
+        for card, words in (((853, 506), ("帮助全部",)), ((851, 586), ("一键领取",))):
+            self.close_popups()
+            self.click(1556, 578, wait=2.5)
+            if not any(t == "联盟" for t, _, _ in text(self.shot(), (700, 70, 900, 110))):
+                log("alliance: panel did not open")
+                break
+            self.click(*card, wait=2.5)
+            if card == (853, 506):
+                # 帮助全部 OCR is flaky (stylised font); the button sits at a fixed spot under the 联盟帮助 title
+                if any("帮助" in t for t, _, _ in text(self.shot(), (700, 130, 900, 165))):
+                    self.click(800, 631, wait=2)
+                    done.append("帮助全部")
+            elif self.press_word(words):
+                done.append(words[0])
+        log(f"alliance: {done}")
+        self.close_popups()
+
+    def mail(self):
+        """Mail categories with a red dot: 一键领取 if present, then 全部已读."""
+        self.click(1556, 640, wait=2.5)
+        if not any("邮件" in t for t, _, _ in text(self.shot(), (700, 70, 900, 110))):
+            return self.close_popups()
+        rows = [y for x, y in red_dots(self.shot(), (900, 140, 1010, 700))]
+        for y in rows:
+            self.click(712, y + 34, wait=2.5)
+            got = [w for w in ("一键领取", "全部已读") if self.press_word((w,), (560, 740, 1040, 829))]
+            log(f"mail row {y}: {got}")
+            self.click(615, 88, wait=2)
+        self.close_popups()
 
     def close_build(self):
         img = self.shot()
@@ -571,53 +654,82 @@ class Bot:
         if any("主城" in t for t, _, _ in text(self.shot(), (900, 760, 1040, 829))):
             self.click(975, 795, wait=4)
 
-    def radar(self, max_tasks=2):
-        """Radar: free power boost, then ally-help tasks (costs radar energy only)."""
+    def radar_icons(self, img):
+        icons = []
+        for f in sorted(g for g in os.listdir(D) if g.startswith("tpl_radar_") and g != "tpl_radar_.png"):
+            icons += [(x, y) for x, y in find(img, cv2.imread(os.path.join(D, f)), 0.75)
+                      if 600 < x < 1000 and 170 < y < 540]
+        return icons
+
+    def open_radar(self):
+        self.to_base()
+        self.recenter()
         hit = find(self.shot(), cv2.imread(os.path.join(D, "tpl_radar.png")), 0.7)
         if not hit:
             log("radar: bubble not visible")
-            return
+            return False
         self.click(*hit[0], wait=2.5)
-        img = self.shot()
-        if not any("雷达" in t for t, _, _ in text(img, (700, 70, 900, 110))):
+        return any("雷达" in t for t, _, _ in text(self.shot(), (700, 70, 900, 110)))
+
+    def radar(self, max_tasks=8):
+        """Radar tasks: ally help (互助), rescue (救援) and dark legion (攻击, one-click deploy, 出征).
+        Costs radar energy only; the paid power boost is never pressed after the free one."""
+        if not self.open_radar():
             log("radar: panel did not open")
             return self.close_popups()
-        words = text(img, (840, 630, 1000, 690))
+        words = text(self.shot(), (840, 630, 1000, 690))
         if any("功率" in t for t, _, _ in words) and any("免费" in t for t, _, _ in words):
             self.click(916, 657, wait=2)
             log("radar: free power boost")
-        avatar = cv2.imread(os.path.join(D, "tpl_radar_avatar.png"))
-        sent = 0
+        sent, tried = 0, []
         for _ in range(max_tasks):
-            img = self.shot()
-            if not any("雷达" in t for t, _, _ in text(img, (700, 70, 900, 110))):
+            icons = [p for p in self.radar_icons(self.shot())
+                     if all(abs(p[0] - q[0]) > 15 or abs(p[1] - q[1]) > 15 for q in tried)]
+            if not icons:
                 break
-            av = [(x, y) for x, y in find(img, avatar, 0.75) if 600 < x < 1000 and 170 < y < 540]
-            if not av:
-                log("radar: no tasks on screen")
-                break
-            self.click(*av[0], wait=2)
-            words = text(self.shot(), (620, 200, 980, 680))
+            tried.append(icons[0])
+            self.click(*icons[0], wait=2)
+            words = text(self.shot(), (620, 200, 980, 690))
+            kind = next((t for t, x, y in words if "任务" in t or "军团" in t), "?")
+            claim = [(x, y) for t, x, y in words if "领取" in t]
+            if claim:
+                self.click(*claim[0], wait=2)
+                log(f"radar: claimed {kind}")
+                self.close_popups()
+                if not self.open_radar():
+                    break
+                continue
             go = [(x, y) for t, x, y in words if t == "前往"]
-            kind = next((t for t, x, y in words if "任务" in t), "?")
             if not go:
-                log(f"radar: no 前往 for {kind}")
-                break
+                log(f"radar: {kind} not ready")
+                self.click(800, 720, wait=1.5)
+                continue
             self.click(*go[0], wait=4)
-            words = text(self.shot(), (560, 150, 1040, 600))
-            act = [(x, y) for t, x, y in words if "互助" in t]
-            if act:
-                self.click(*act[0], wait=3)
-                sent += 1
-                log(f"radar: {kind} sent")
-            else:
+            words = text(self.shot(), (560, 100, 1040, 720))
+            act = [(t, x, y) for t, x, y in words if "互助" in t or "救援" in t or t.startswith("攻击")]
+            if not act:
                 log(f"radar: {kind} unknown buttons {[t for t, _, _ in words][:12]}")
-            self.to_base()
-            hit = find(self.shot(), cv2.imread(os.path.join(D, "tpl_radar.png")), 0.7)
-            if not hit:
+            elif act[0][0].startswith("攻击"):
+                self.click(act[0][1], act[0][2], wait=3)
+                deploy = [(x, y) for t, x, y in text(self.shot(), (900, 600, 1150, 720)) if "上阵" in t]
+                if deploy:
+                    self.click(*deploy[0], wait=2)
+                # 出征 glows and OCR often misses it; the formation screen is recognised by its hint text
+                if any("上阵" in t for t, _, _ in text(self.shot(), (150, 640, 1150, 740))):
+                    self.click(800, 372, wait=3)
+                    sent += 1
+                    log(f"radar: {kind} attack sent")
+                else:
+                    log(f"radar: {kind} no 出征 (march queue full?)")
+                    self.close_popups()
+            else:
+                self.click(act[0][1], act[0][2], wait=3)
+                sent += 1
+                log(f"radar: {kind} {act[0][0]} sent")
+            if not self.open_radar():
                 break
-            self.click(*hit[0], wait=2.5)
         self.close_popups()
+        self.to_base()
         return sent
 
     def run_step(self, name, fn):
@@ -685,6 +797,7 @@ class Bot:
                          ("tasks", self.claim_tasks), ("tech", self.tech),
                          ("radar", self.radar), ("red dots", self.red_dot_sweep),
                          ("build", self.build_both), ("hero recruit", self.hero_recruit),
+                         ("bag", self.use_bag_items), ("alliance", self.alliance), ("mail", self.mail),
                          ("recenter", self.recenter), ("train", self.train),
                          ("recenter", self.recenter), ("merge units", self.merge_units),
                          ("merge lookalikes", self.merge_lookalikes),
