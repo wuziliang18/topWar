@@ -382,7 +382,7 @@ class Bot:
             return self.close_popups()
         done = 0
         for _ in range(12):
-            dots = red_dots(self.shot(), (590, 230, 1010, 820))
+            dots = red_dots(self.shot(), (590, 175, 1010, 820))
             if not dots:
                 break
             progressed = False
@@ -488,14 +488,15 @@ class Bot:
 
     def merge_units(self, max_merges=10):
         """Units and other buildings: tpl_u_*.png; any template with 2+ copies on screen gets a pair merged."""
-        done = 0
+        done, failed = 0, []
         for _ in range(max_merges):
             img = self.shot()
             tfiles = sorted(f for f in os.listdir(D) if f.startswith("tpl_u_") and f.endswith(".png"))
             pair = None
             for f in tfiles:
                 t = cv2.imread(os.path.join(D, f))
-                hits = [(x, y) for x, y, sc in find3(img, t, 0.9, gap=15) if on_map(x, y)]
+                hits = [(x, y) for x, y, sc in find3(img, t, 0.9, gap=15) if on_map(x, y)
+                        and all(abs(x - fx) > 20 or abs(y - fy) > 20 for fx, fy in failed)]
                 if len(hits) >= 2:
                     a = hits[0]
                     b = min(hits[1:], key=lambda h: (h[0] - a[0]) ** 2 + (h[1] - a[1]) ** 2)
@@ -506,9 +507,15 @@ class Bot:
             f, a, b, t = pair
             self.slow_drag(a, b)
             time.sleep(2)
+            self.close_popups()
+            still = [(x, y) for x, y, sc in find3(self.shot(), t, 0.9, gap=15)
+                     if abs(x - a[0]) < 15 and abs(y - a[1]) < 15]
+            if still:
+                failed.append(a)
+                log(f"merge {f} {a}->{b} did not merge")
+                continue
             log(f"merge {f} {a}->{b}")
             done += 1
-            self.close_popups()
             img = self.shot()
             find3(img, t, 0.5)
             h, w = (round(v * LAST_SCALE) for v in t.shape[:2])
