@@ -9,7 +9,7 @@ TMP = os.path.join(D, "_ocr.png")
 logging.basicConfig(filename=os.path.join(D, "bot.log"), level=logging.INFO,
                     format="%(asctime)s %(message)s", datefmt="%m-%d %H:%M:%S")
 log = logging.info
-T = {n: cv2.imread(os.path.join(D, f"tpl_{n}.png")) for n in ("coin", "coin2", "x", "back", "mine", "ok", "flask", "x2", "back2")}
+T = {n: cv2.imread(os.path.join(D, f"tpl_{n}.png")) for n in ("coin", "coin2", "x", "back", "mine", "ok", "flask", "x2", "back2", "bank", "flask2")}
 # panels the bot must not work in: battles, hero draws, shops. Title text, matched by substring.
 IGNORE = ("沙盘演习", "每日军情", "战锤入侵", "商店", "充值", "礼包", "竞技", "远征")
 CLAIM = ("领取奖励", "领取", "一键领取", "全部领取", "免费领取", "领取全部", "确定", "好的", "收下", "点击领取")
@@ -44,6 +44,23 @@ def find3(img, tpl, thr, gap=20):
     return [(int(x + w / 2), int(y + h / 2), float(r[y, x])) for x, y in pts]
 
 
+def find1(img, tpl, thr, gap=14):
+    """Template matches at scale 1.0 only: troop templates are cut at the same fixed zoom they are searched at."""
+    r = cv2.matchTemplate(img, tpl, cv2.TM_CCOEFF_NORMED)
+    h, w = tpl.shape[:2]
+    ys, xs = np.where(r > thr)
+    pts = []
+    for x, y in sorted(zip(xs, ys), key=lambda p: -r[p[1], p[0]]):
+        if all(abs(x - a) > gap or abs(y - b) > gap for a, b in pts):
+            pts.append((x, y))
+    return [(int(x + w // 2), int(y + h // 2), float(r[y, x])) for x, y in pts]
+
+
+def find_flask(img, thr=0.68):
+    """HQ flask bubble: yellow while research is waiting, white otherwise."""
+    return find3(img, T["flask"], thr) or find3(img, T["flask2"], thr)
+
+
 def on_map(x, y):
     """Point is on the playfield, not under the HUD."""
     if y < 160 and x < 320 or y < 90 or y > 805:
@@ -67,7 +84,8 @@ def red_dots(img, box):
 def text(img, box=None, scale=1):
     x0, y0 = 0, 0
     if box:
-        x0, y0, x1, y1 = box
+        H, W = img.shape[:2]
+        x0, y0, x1, y1 = max(0, int(box[0])), max(0, int(box[1])), min(W, int(box[2])), min(H, int(box[3]))
         img = img[y0:y1, x0:x1]
     if scale != 1:
         img = cv2.resize(img, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
@@ -87,6 +105,10 @@ def check_pause():
         raise Paused()
 
 
+class JobRequested(Exception):
+    pass
+
+
 class StepTimeout(Exception):
     pass
 
@@ -95,17 +117,29 @@ class Stuck(Exception):
     pass
 
 
+PAGE_W, PAGE_H = 1600, 829
 STEP_SECONDS = 180      # one step may not run longer than this
 SAME_LIMIT = 6          # this many clicks in a row with no visible change = stuck
+
+# names of "act:kind" jobs, shown in the page (BUTTON_JS) and in the notification when a job ends
+JOB_ACT_NAMES = {"merge": "合并", "build": "造8合1", "build4": "造4合1", "merge2": "合并两次", "train": "全部生产"}
+JOB_KIND_NAMES = {"all": "兵和船"}
+
+
+def job_label(job):
+    act, _, kind = job.partition(":")
+    return JOB_ACT_NAMES.get(act, act) + JOB_KIND_NAMES.get(kind, kind)
 
 
 # Pause button shown in the page header of the bot Chrome. It only flips localStorage.twbot_pause;
 # the bot reads that flag before every click. __twbotBeat is the bot's heartbeat for the label.
 BUTTON_JS = r"""
 (() => {
-  if (window.__twbotBtn) return;
+  if (window.__twbotBtn8) return;
+  if (window.__twbotBtn) window.__twbotBtn.remove();     // an older version of these buttons
+  document.querySelectorAll('[data-twbot-jobs]').forEach(e => e.remove());   // every older copy of the job buttons
   const b = document.createElement('button');
-  window.__twbotBtn = b;
+  window.__twbotBtn = window.__twbotBtn8 = b;
   b.style.cssText = 'position:fixed;top:14px;left:300px;z-index:2147483647;padding:8px 16px;border:0;' +
     'border-radius:18px;font:bold 15px sans-serif;color:#fff;cursor:pointer;box-shadow:0 2px 6px rgba(0,0,0,.3)';
   const paint = () => {
@@ -122,15 +156,83 @@ BUTTON_JS = r"""
     if (paused) { localStorage.twbot_resume = String(Date.now()); window.__twbotFilePause = false; }
     paint();
   };
-  const add = () => { if (document.body) { document.body.appendChild(b); paint(); setInterval(paint, 2000); } else setTimeout(add, 500); };
+  // building jobs: the bot runs the clicked one next (even while paused), then goes back to what it was doing
+  const jobs = window.__twbotJobs = document.createElement('div');
+  jobs.dataset.twbotJobs = '1';
+  jobs.style.cssText = 'position:fixed;top:14px;left:470px;z-index:2147483647;display:flex;gap:6px;align-items:center';
+  const status = document.createElement('span');
+  status.style.cssText = 'font:bold 13px sans-serif;color:#333;margin-left:6px';
+  // one 「建筑工具」 button; the jobs sit in a drop-down under it, a row per kind
+  const menuBtn = document.createElement('button');
+  menuBtn.textContent = '建筑工具 ▾';
+  menuBtn.style.cssText = 'padding:6px 12px;border:0;border-radius:14px;font:bold 13px sans-serif;color:#fff;' +
+    'cursor:pointer;background:#3b7dd8';
+  const menu = document.createElement('div');
+  menu.style.cssText = 'display:none;position:absolute;top:34px;left:0;background:#fff;border-radius:10px;' +
+    'box-shadow:0 4px 16px rgba(0,0,0,.25);padding:8px;flex-direction:column;gap:6px';
+  menuBtn.onclick = () => { menu.style.display = menu.style.display === 'none' ? 'flex' : 'none'; };
+  const wrap = document.createElement('div');
+  wrap.style.cssText = 'position:relative';
+  wrap.appendChild(menuBtn); wrap.appendChild(menu); jobs.appendChild(wrap);
+  const NAMES = __JOB_ACT_NAMES__, KIND_NAMES = __JOB_KIND_NAMES__;
+  for (const [kind, acts] of [['金矿', 'mb'], ['兵工厂', 'mb'], ['造船厂', 'mb'], ['战车', 'm'], ['船', 'm'], ['all', 't']]) {
+    const row = document.createElement('div');
+    row.style.cssText = 'display:flex;gap:6px;align-items:center';
+    const name = document.createElement('span');
+    name.textContent = KIND_NAMES[kind] || kind;
+    name.style.cssText = 'font:bold 13px sans-serif;color:#333;width:48px';
+    row.appendChild(name);
+    for (const act of ['merge', 'build', 'train']) {
+      if (!acts.includes(act[0])) continue;
+      const j = document.createElement('button');
+      j.textContent = NAMES[act];
+      j.style.cssText = 'padding:5px 10px;border:0;border-radius:12px;font:bold 13px sans-serif;color:#fff;' +
+        'cursor:pointer;white-space:nowrap;background:' + (act === 'merge' ? '#3b7dd8' : '#7a4fd0');
+      j.onclick = () => {
+        menu.style.display = 'none';
+        if (window.__twbotJobNow || localStorage.twbot_job) {     // one job at a time: a second click is ignored
+          status.textContent = '已有任务，等它做完再点';
+          return;
+        }
+        localStorage.twbot_job = act + ':' + kind; paint();
+      };
+      row.appendChild(j);
+    }
+    menu.appendChild(row);
+  }
+  jobs.appendChild(status);
+  // a red 停止 button while a job runs; a green banner for a few seconds when one ends (no alert(): it would
+  // block the page and the bot with it)
+  const stop = document.createElement('button');
+  stop.textContent = '停止';
+  stop.style.cssText = 'display:none;padding:6px 12px;border:0;border-radius:14px;font:bold 13px sans-serif;' +
+    'color:#fff;cursor:pointer;background:#d33';
+  stop.onclick = () => { localStorage.twbot_job_stop = '1'; stop.textContent = '停止中…'; };
+  jobs.appendChild(stop);
+  const label = j => { const [a, k] = j.split(':'); return (NAMES[a] || a) + (KIND_NAMES[k] || k); };
+  const paintJob = () => {
+    const now = window.__twbotJobNow, queued = localStorage.twbot_job, done = window.__twbotJobDone;
+    stop.style.display = now ? '' : 'none';
+    if (!now) stop.textContent = '停止';
+    status.style.color = '#333';
+    if (now) status.textContent = '执行中：' + label(now);
+    else if (queued) status.textContent = '排队：' + label(queued);
+    else if (done && Date.now() - done.t < 15000) {
+      status.textContent = done.result + '：' + label(done.job); status.style.color = done.ok ? '#1a8f3a' : '#c33';
+    } else status.textContent = '';
+  };
+  const add = () => { if (document.body) { document.body.appendChild(b); document.body.appendChild(jobs); paint(); paintJob();
+    setInterval(paint, 2000); setInterval(paintJob, 1000); } else setTimeout(add, 500); };
   add();
 })();
-"""
+""".replace("__JOB_ACT_NAMES__", json.dumps(JOB_ACT_NAMES, ensure_ascii=False)) \
+    .replace("__JOB_KIND_NAMES__", json.dumps(JOB_KIND_NAMES, ensure_ascii=False))
 
 
 class Bot:
     def __init__(self):
         self.p = Page()
+        self.job, self.job_stop = "", False   # job requested from the page buttons, see run_job
         self.install_button()
         self.deadline = None
         self.cooldown = {}          # template file -> time until which we do not try to merge it
@@ -138,7 +240,14 @@ class Bot:
         self._same = 0
         self._clicked = False
 
+    def fix_viewport(self):
+        # every coordinate in this bot is for a 1600x829 page: hold the page at that size whatever the window is
+        self.p.call("Emulation.setDeviceMetricsOverride", width=PAGE_W, height=PAGE_H, deviceScaleFactor=0,
+                    mobile=False)
+        time.sleep(1)
+
     def install_button(self):
+        self.fix_viewport()
         try:
             self.p.call("Page.addScriptToEvaluateOnNewDocument", source=BUTTON_JS)
             self.p.call("Runtime.evaluate", expression=BUTTON_JS)
@@ -149,10 +258,14 @@ class Bot:
         """Heartbeat for the in-page button; returns True when paused from the button.
         A resume click in the page also clears a ./tw pause file."""
         r = self.p.call("Runtime.evaluate", returnByValue=True, expression=(
-            "(window.__twbotBtn || eval(%s), window.__twbotBeat = Date.now(), window.__twbotFilePause = %s,"
-            " [localStorage.twbot_pause === '1', localStorage.twbot_resume || ''])"
+            "(window.__twbotBtn8 || eval(%s), window.__twbotBeat = Date.now(), window.__twbotFilePause = %s,"
+            " [localStorage.twbot_pause === '1', localStorage.twbot_resume || '', localStorage.twbot_job || '',"
+            "  localStorage.twbot_job_stop === '1', innerWidth])"
             % (json.dumps(BUTTON_JS), "true" if os.path.exists(PAUSE) else "false")))
-        paused, resume = r.get("result", {}).get("value") or [False, ""]
+        paused, resume, self.job, self.job_stop, width = \
+            r.get("result", {}).get("value") or [False, "", "", False, PAGE_W]
+        if width != PAGE_W:             # another DevTools client dropped our size override: put it back
+            self.fix_viewport()
         if resume and resume != getattr(self, "_resume_seen", resume):
             if os.path.exists(PAUSE):
                 os.remove(PAUSE)
@@ -161,13 +274,47 @@ class Bot:
         return bool(paused)
 
     def check(self):
-        if self.browser_paused() or os.path.exists(PAUSE):
+        paused = self.browser_paused()
+        if getattr(self, "in_job", False):
+            if self.job_stop:               # the red 停止 button next to the job buttons
+                raise Paused()
+            return                          # a job runs whether the cycle is paused or not
+        if self.job:
+            raise JobRequested()
+        if paused or os.path.exists(PAUSE):
             raise Paused()
+
+    def run_job(self):
+        """A job from the page buttons. It runs even while the cycle is paused and leaves the pause state as it was."""
+        import tools
+        job = self.job
+        js = lambda e: self.p.call("Runtime.evaluate", expression=e, returnByValue=True)
+        js("localStorage.removeItem('twbot_job'); localStorage.removeItem('twbot_job_stop');"
+           " window.__twbotJobNow = %s" % json.dumps(job))
+        self.in_job, self.job = True, ""
+        self.deadline, self.stuck_off = None, True
+        result = "完成"
+        try:
+            tools.run(self, job)
+        except Paused:
+            log(f"tools: {job} stopped from the page")
+            result = "已停止"
+        except Exception as e:
+            log(f"tools: {job} failed: {e!r}")
+            result = "出错"
+        finally:
+            self.in_job, self.stuck_off = False, False
+            msg = f"{result}：{job_label(job)}"
+            js("window.__twbotJobNow = ''; localStorage.removeItem('twbot_job_stop');"
+               " window.__twbotJobDone = {t: Date.now(), ok: %s, result: %s, job: %s}"
+               % ("true" if result == "完成" else "false", json.dumps(result), json.dumps(job)))
+            os.system("osascript -e %s >/dev/null 2>&1 &" % json.dumps(
+                f'display notification "{msg}" with title "Top War 建筑工具"', ensure_ascii=False).replace("$", ""))
 
     def shot(self):
         img = self.p.screenshot()
         th = cv2.resize(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), (160, 90)).astype(int)
-        if self._clicked and self._thumb is not None:
+        if self._clicked and self._thumb is not None and not getattr(self, "stuck_off", False):
             self._same = self._same + 1 if np.abs(th - self._thumb).mean() < 1.5 else 0
             if self._same >= SAME_LIMIT:
                 self._same = 0
@@ -256,48 +403,30 @@ class Bot:
             self.close_popups()
         return total
 
+    # windows and the world map are read from the game's scene, see scene.py
     def at_base(self, img=None):
-        img = self.shot() if img is None else img
-        words = text(img, (560, 760, 1040, 830))
-        # 建造 bottom-left plus 世界 bottom-right; a tutorial hand can hide part of 建造, so either is enough
-        if not any((t.strip() in ("建造", "建") and x < 700) or (t.strip() == "世界" and x > 900) for t, x, _ in words):
-            return False
-        # a dimmed overlay popup still shows the build button underneath
-        return not (find(img, T["x"], 0.8) or find(img, T["x2"], 0.8) or find(img, T["back"], 0.8))
+        import scene
+        return scene.at_base(self)
+
+    def close_popups(self):
+        import scene
+        return scene.close_popups(self)
+
+    def to_base(self):
+        self.close_popups()
 
     def title(self, img=None):
         img = self.shot() if img is None else img
         return "".join(t for t, _, _ in text(img, (640, 65, 960, 112)))
 
-    def close_popups(self):
-        tried = []
-        for _ in range(8):
-            img = self.shot()
-            if self.at_base(img):
-                return True
-            ok = [(x, y) for t, x, y in text(img, (560, 300, 1040, 829)) if t.strip() in ("好的", "确定")][:1]
-            cands = ok + find(img, T["back"], 0.7) + find(img, T["back2"], 0.75) + \
-                find(img, T["x"], 0.8) + find(img, T["x2"], 0.8)
-            cands = [c for c in cands if tried.count(c) < 2]   # a button that did nothing twice is skipped
-            if cands:
-                log(f"close popup at {cands[0]}")
-                tried.append(cands[0])
-                self.click(*cands[0], wait=1.5)
-            else:
-                self.p.call("Input.dispatchKeyEvent", type="keyDown", key="Escape", code="Escape", windowsVirtualKeyCode=27)
-                self.p.call("Input.dispatchKeyEvent", type="keyUp", key="Escape", code="Escape", windowsVirtualKeyCode=27)
-                time.sleep(1.5)
-                tried = []
-        log("ERROR not at base after closing popups")
-        return False
-
     def collect(self):
-        img = self.shot()
-        pts = find(img, T["coin"], 0.75) or find(img, T["coin2"], 0.7)
-        for x, y in pts:
-            self.click(x, y, wait=0.4)
-        if pts:
-            log(f"collected {len(pts)} coin bubbles")
+        """One tap on the coin bank's bubble collects every mine. Mines are never tapped: that selects them."""
+        bank = find3(self.shot(), T["bank"], 0.75)
+        if not bank:
+            return log("collect: coin bank not on screen")
+        x, y, _ = bank[0]
+        self.click(int(x - 3 * LAST_SCALE), int(y - 110 * LAST_SCALE), wait=1.5)
+        log("collected via bank")
 
     def claim_task(self):
         for t, x, y in text(self.shot(), (640, 690, 960, 728)):
@@ -314,7 +443,13 @@ class Bot:
     BUILD_CARDS = {"兵工厂": 679, "金矿": 800}   # card x in the build panel (OCR misreads 兵工厂)
 
     def build(self, kind="金矿", n=1):
+        if not self.at_base():
+            return log(f"build {kind}: not at base")
         self.click(625, 800, wait=2)
+        # a paid offer left open would take the card click on its buy button: only go on if the panel is up
+        if not any("金矿" in t for t, _, _ in text(self.shot(), (560, 600, 1060, 829))):
+            log(f"build {kind}: build panel did not open")
+            return self.close_popups()
         self.click(self.BUILD_CARDS[kind], 720, wait=1.5)
         btn = [(x, y) for t, x, y in text(self.shot(), (560, 600, 1060, 829)) if "点击建造" in t]
         if not btn:
@@ -337,11 +472,87 @@ class Bot:
         self.close_build()
         return built
 
-    def build_both(self, n=3):
-        """A few factories and mines per cycle; the merge steps that follow combine them up to the max level."""
-        for kind in ("兵工厂", "金矿"):
+    def build_both(self, n=4):
+        self.close_popups()
+        self.build_merge("金矿", n)              # factories: the player places them by hand
+
+    @staticmethod
+    def map_shift(a, b):
+        """Camera pan between two shots, from phase correlation of the playfield (HUD and build panel cut off)."""
+        ga, gb = (cv2.cvtColor(i, cv2.COLOR_BGR2GRAY)[70:640, 100:1500].astype(np.float32) for i in (a, b))
+        (dx, dy), _ = cv2.phaseCorrelate(ga, gb)
+        return dx, dy
+
+    def build_merge(self, kind, n=4):
+        """Build n of a kind and merge them in pairs (1+2, 3+4, then the two results). New buildings are all the
+        same level, so no level templates are needed: each one's spot is taken from its placement ghost and
+        moved along with every camera pan."""
+        time.sleep(1.5)                      # coin pop-ups from collect fade out
+        if not self.close_popups():
+            return log(f"build {kind}: not at base")
+        self.click(625, 800, wait=2)
+        # a paid offer left open would take the card click on its buy button: only go on if the panel is up
+        if not any("金矿" in t for t, _, _ in text(self.shot(), (560, 600, 1060, 829))):
+            log(f"build {kind}: build panel did not open")
+            return self.close_popups()
+        self.click(self.BUILD_CARDS[kind], 720, wait=1.5)
+        btn = [(x, y) for t, x, y in text(self.shot(), (560, 600, 1060, 829)) if "点击建造" in t]
+        if not btn:
+            log(f"build {kind}: no 点击建造")
+            return self.close_build()
+        self.click(*btn[0], wait=2)
+        spots = []
+        img = self.shot()
+        for _ in range(n):
+            msgs = "".join(t for t, _, _ in text(img, (500, 200, 1100, 320)))
+            if "探索" in msgs or "不足" in msgs or "上限" in msgs:
+                log(f"build {kind} stop: {msgs}")
+                break
+            ok = find3(img, T["ok"], 0.8)
+            if not ok:
+                break
+            ox, oy, _ = ok[0]
+            s = LAST_SCALE / 0.9                     # offsets measured at scale 0.9
+            spots.append((ox - 33 * s, oy - 58 * s))  # ghost sits up-left of its ✓ button
+            if os.environ.get("TW_DEBUG"):
+                cv2.imwrite(os.path.join(os.environ["TW_DEBUG"], f"place_{len(spots)}.png"), img)
+            self.click(ox, oy, wait=2)
+            new = self.shot()
+            dx, dy = self.map_shift(img, new)
+            spots = [(x + dx, y + dy) for x, y in spots]
+            img = new
+        log(f"built {len(spots)} {kind}")
+        self.close_build()
+        new = self.shot()
+        dx, dy = self.map_shift(img, new)
+        spots = [(int(x + dx), int(y + dy)) for x, y in spots]
+        merged = 0
+        for a, b in ((0, 1), (2, 3), (1, 3)):
+            if b >= len(spots):
+                break
+            (ax, ay), (bx, by) = spots[a], spots[b]
+            if not (on_map(ax, ay) and on_map(bx, by)):
+                log(f"build {kind}: spot off screen {spots[a]} {spots[b]}")
+                break
+            before = self.shot()
+            if os.environ.get("TW_DEBUG"):
+                dbg = before.copy()
+                for k, (x, y) in enumerate(spots):
+                    cv2.circle(dbg, (int(x), int(y)), 12, (0, 0, 255), 3)
+                    cv2.putText(dbg, str(k), (int(x) + 14, int(y)), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 2)
+                cv2.imwrite(os.path.join(os.environ["TW_DEBUG"], f"merge_{a}{b}.png"), dbg)
+            self.slow_drag((ax, ay), (bx, by))
+            time.sleep(2)
+            toast = "".join(w for w, _, _ in text(self.shot(), (450, 180, 1150, 340)))
+            if any(k in toast for k in ("科技", "解锁", "上限", "最高")):
+                log(f"build {kind}: merge capped: {toast}")
+                break
             self.close_popups()
-            self.build(kind, n)
+            dx, dy = self.map_shift(before, self.shot())
+            spots = [(int(x + dx), int(y + dy)) for x, y in spots]
+            merged += 1
+        log(f"build {kind}: merged {merged} pairs")
+        return merged
 
     def hero_recruit(self):
         """Free daily pulls in 普通招募 and 技能研究 (5 each). The result page's 招募1次 costs tickets: never pressed."""
@@ -522,7 +733,7 @@ class Bot:
         return 0
 
     def tech(self):
-        hit = find(self.shot(), T["flask"], 0.75)
+        hit = [(x, y) for x, y, _ in find_flask(self.shot(), 0.75)]
         if not hit:
             return
         self.click(*hit[0], wait=2.5)
@@ -571,7 +782,7 @@ class Bot:
         """Keep the map zoom near the one the templates were cut at (flask bubble ~30px)."""
         for _ in range(8):
             img = self.shot()
-            hits = find3(img, T["flask"], 0.68)
+            hits = find_flask(img, 0.68)
             if not hits:
                 return
             if 1.2 <= LAST_SCALE <= 1.45:
@@ -581,11 +792,26 @@ class Bot:
             self.p.call("Input.dispatchMouseEvent", type="mouseWheel", x=x, y=y, deltaX=0, deltaY=dy)
             time.sleep(1.0)
 
-    def recenter(self, target=(820, 560)):
+    def find_hq(self):
+        """Flask bubble somewhere on screen; if not, pan in a spiral around the current view to find it."""
+        for dx, dy in ((0, 0), (-400, -280), (400, 0), (400, 0), (0, 280), (-400, 0), (-400, 0),
+                       (0, 280), (400, 0), (400, 0)):
+            if dx or dy:
+                sx, sy = (1350 if dx < 0 else 950), (600 if dy < 0 else 300)
+                self.slow_drag((sx, sy), (sx + dx, sy + dy))
+                time.sleep(1.2)
+            if find_flask(self.shot(), 0.68):
+                return True
+        log("ERROR recenter: HQ not found after panning around")
+        return False
+
+    def recenter(self, target=(1100, 600)):   # HQ right of centre so the coin bank (up-left of it) is on screen
         """Pan so the HQ flask bubble sits at target; the camera drifts after task claims."""
+        if not self.find_hq():
+            return False
         self.zoom_fix()
         for _ in range(4):
-            hit = find(self.shot(), T["flask"], 0.68)
+            hit = [(x, y) for x, y, _ in find_flask(self.shot(), 0.68)]
             if not hit:
                 log("recenter: HQ not visible")
                 return False
@@ -637,6 +863,219 @@ class Bot:
                 log(f"lookalike merge {a}->{b} ({sc:.2f})")
         return done
 
+    def label_at(self, pt):
+        """Tap a unit or building and read the name (and level) label the game shows on it."""
+        self.click(*pt, wait=1.0)
+        words = text(self.shot(), (pt[0] - 130, pt[1] - 60, pt[0] + 130, pt[1] + 40), scale=2)
+        words = [(t, x, y) for t, x, y in words if re.search(r"[\u4e00-\u9fff]", t)]
+        if not words:
+            return ""
+        name = min((w for w in words if not re.fullmatch(r"\d+级", w[0])),
+                   key=lambda w: abs(w[1] - pt[0]) + abs(w[2] - pt[1]), default=("", 0, 0))[0]
+        level = next((t for t, x, y in words if re.fullmatch(r"\d+级", t)), "")
+        return name + level
+
+    BUILDING_NAMES = ("兵工厂", "金矿", "造船厂", "飞机厂")
+
+    def unit_key(self, pt):
+        label = self.label_at(pt)
+        name = re.sub(r"\d+级$", "", label)
+        if not name:
+            return ""
+        # troops: every level has its own name; buildings share a name, so the level is part of the key
+        return label if any(n in name for n in self.BUILDING_NAMES) else name
+
+    def merge_verified(self, max_merges=25, patch=26):
+        """Tap every lookalike candidate, read its name, merge any two with the same name."""
+        from pairs import find_pairs
+        done = 0
+        for _ in range(4):
+            pts = []
+            for _, a, b in find_pairs(self.shot(), on_map, patch=patch, thr=0.85):
+                for p in (a, b):
+                    if all(abs(p[0] - q[0]) > 22 or abs(p[1] - q[1]) > 22 for q in pts):
+                        pts.append(p)
+            groups = {}
+            for p in pts[:40]:
+                k = self.unit_key(p)
+                if k:
+                    groups.setdefault(k, []).append(p)
+            merged = 0
+            for k, ps in groups.items():
+                while len(ps) >= 2 and done < max_merges:
+                    a = ps.pop()
+                    b = min(ps, key=lambda q: (q[0] - a[0]) ** 2 + (q[1] - a[1]) ** 2)
+                    ps.remove(b)
+                    self.click(*a, wait=0.6)
+                    self.slow_drag(a, b)
+                    time.sleep(1.5)
+                    log(f"merge {k} {a}->{b}")
+                    merged += 1
+                    done += 1
+            self.close_popups()
+            if not merged:
+                break
+        return done
+
+    # ---- troops by name: tpl_n_<name>.png, cut and searched at the recenter() zoom ----
+    NOT_TROOP = ("厂", "矿", "所", "部", "站", "塔", "中心", "馆", "车间", "仓", "雷达", "港", "营", "基地")
+    TROOP_TPL = 28
+
+    def troop_templates(self):
+        out = {}
+        for f in sorted(os.listdir(D)):
+            if f.startswith("tpl_n_") and f.endswith(".png"):
+                out[f[6:-4]] = cv2.imread(os.path.join(D, f))
+        return out
+
+    def known_troops(self, img, tpls=None):
+        """name -> [(x, y)] for every troop a name template finds on screen."""
+        tpls = tpls if tpls is not None else self.troop_templates()
+        hits, taken = {}, []
+        for name, t in tpls.items():
+            for x, y, sc in find1(img, t, 0.86):
+                if on_map(x, y) and all(abs(x - a) > 14 or abs(y - b) > 14 for a, b in taken):
+                    hits.setdefault(name, []).append((x, y))
+                    taken.append((x, y))
+        return hits
+
+    def learn_troops(self, max_taps=120):
+        """Pre-pass: tap every unknown object on the base, read its name, save a template per troop name.
+        Taps on empty ground change nothing on screen, so the stuck detector is off here."""
+        from pairs import grass_mask, bare_mask
+        self.recenter()
+        img = self.shot()
+        tpls = self.troop_templates()
+        known = [p for ps in self.known_troops(img, tpls).values() for p in ps]
+        sat = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)[:, :, 1]
+        # objects: not grass, not sand or sea, and not the white fog over unexplored land (tapping it pops 请先探索)
+        g = grass_mask(img)
+        near_grass = cv2.dilate(g, np.ones((41, 41), np.uint8))   # the base is the green island; skip desert decor
+        obj = ((g == 0) & (bare_mask(img) == 0) & (sat > 60) & (near_grass > 0)).astype(np.uint8)
+        h = self.TROOP_TPL // 2
+        pts = [(x, y) for y in range(170, 790, 22) for x in range(30, 1490, 22)
+               if on_map(x, y) and obj[y - 8:y + 8, x - 8:x + 8].mean() > 0.4
+               and all(abs(x - a) > 16 or abs(y - b) > 16 for a, b in known)]
+        learned, taps, skip = 0, 0, []
+        self.stuck_off = True                # empty-ground taps are expected here
+        for x, y in pts:
+            if taps >= max_taps:
+                break
+            if any(abs(x - a) < 20 and abs(y - b) < 20 for a, b in skip):
+                continue
+            taps += 1
+            label = self.label_at((x, y))
+            skip.append((x, y))
+            if any("探索" in t for t, _, _ in text(self.shot(), (500, 180, 1300, 260))):
+                self.close_popups()
+                continue
+            # a real unit label is a name plus a level, e.g. 全地形装甲车16级; anything else is OCR noise
+            if not re.fullmatch(r"[\u4e00-\u9fff]{2,10}\d+级", label):
+                continue
+            name = re.sub(r"\d+级$", "", label)
+            if any(n in name for n in self.NOT_TROOP) or name in tpls:
+                continue
+            crop = img[y - h:y + h, x - h:x + h]
+            if crop.shape[:2] != (2 * h, 2 * h):
+                continue
+            cv2.imwrite(os.path.join(D, f"tpl_n_{name}.png"), crop)
+            tpls[name] = crop
+            learned += 1
+            log(f"learned troop {name} at {(x, y)}")
+        self.stuck_off = False
+        self.close_popups()
+        log(f"learn troops: {taps} taps, {learned} new names, {len(tpls)} known")
+
+    def merge_troops(self, max_merges=30):
+        """Merge any two troops a name template finds, nearest pair first, until none is left."""
+        self.recenter()
+        done, failed = 0, []
+        while done < max_merges:
+            hits = self.known_troops(self.shot())
+            pair = None
+            for name, ps in hits.items():
+                ps = [p for p in ps if all(abs(p[0] - a) > 10 or abs(p[1] - b) > 10 for a, b in failed)]
+                for i, a in enumerate(ps):
+                    for b in ps[i + 1:]:
+                        d = (a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2
+                        if pair is None or d < pair[0]:
+                            pair = (d, name, a, b)
+            if not pair:
+                break
+            _, name, a, b = pair
+            self.click(*a, wait=0.6)
+            self.slow_drag(a, b)
+            time.sleep(1.2)
+            toast = "".join(w for w, _, _ in text(self.shot(), (450, 180, 1150, 340)))
+            self.close_popups()
+            after = self.known_troops(self.shot()).get(name, [])
+            if any(abs(p[0] - a[0]) < 10 and abs(p[1] - a[1]) < 10 for p in after):
+                failed.append(a)
+                log(f"merge {name} {a}->{b} did not merge {toast[:30]}")
+                continue
+            log(f"merge {name} {a}->{b}")
+            done += 1
+        return done
+
+    def building_candidates(self, img):
+        """Mines (yellow coin bubble above them), idle factories (Z bubble) and any known building template."""
+        c = []
+
+        def add(x, y):
+            if on_map(x, y) and all(abs(x - a) > 40 or abs(y - b) > 40 for a, b in c):
+                c.append((x, y))
+        hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+        coin = ((hsv[:, :, 0] >= 18) & (hsv[:, :, 0] <= 32) & (hsv[:, :, 1] > 150) & (hsv[:, :, 2] > 200)).astype(np.uint8)
+        _, _, st, cen = cv2.connectedComponentsWithStats(coin)
+        for (x, y, w, h, a), (cx, cy) in zip(st[1:], cen[1:]):
+            if 12 <= w <= 30 and 12 <= h <= 30 and a > 80 and abs(w - h) < 8:
+                add(int(cx), int(cy) + 37)
+        for x, y, _ in find3(img, cv2.imread(os.path.join(D, "tpl_z.png")), 0.7, gap=30):
+            add(x, y + 30)
+        for f in sorted(os.listdir(D)):
+            if f.startswith(("tpl_fac_", "tpl_mine_")) and f.endswith(".png"):
+                for x, y, _ in find1(img, cv2.imread(os.path.join(D, f)), 0.8, gap=40):
+                    add(x, y)
+        return c
+
+    def merge_buildings(self, passes=4):
+        """Tap every factory and mine, read 兵工厂N级 / 金矿N级, merge any two of the same level; repeat."""
+        done = 0
+        for _ in range(passes):
+            self.recenter()
+            img = self.shot()
+            groups = {}
+            for p in self.building_candidates(img)[:40]:
+                m = re.search(r"(兵工厂|金矿)(\d+)级", self.label_at(p))
+                if not m:
+                    continue
+                groups.setdefault(m.group(0), []).append(p)
+                tpl = os.path.join(D, f"tpl_fac_{m.group(2)}.png")
+                if m.group(1) == "兵工厂" and not os.path.exists(tpl):
+                    crop = img[p[1] - 30:p[1] + 30, p[0] - 30:p[0] + 30]
+                    if crop.shape[:2] == (60, 60):
+                        cv2.imwrite(tpl, crop)
+                        log(f"learned factory template lv{m.group(2)}")
+            self.close_popups()
+            merged = 0
+            for key, ps in sorted(groups.items()):
+                while len(ps) >= 2:
+                    a = ps.pop()
+                    b = min(ps, key=lambda q: (q[0] - a[0]) ** 2 + (q[1] - a[1]) ** 2)
+                    ps.remove(b)
+                    self.click(*a, wait=0.6)
+                    self.slow_drag(a, b)
+                    time.sleep(1.5)
+                    self.close_popups()
+                    log(f"merge {key} {a}->{b}")
+                    merged += 1
+            log(f"merge buildings pass: {sum(len(v) for v in groups.values())} left unpaired, {merged} merged, "
+                f"levels {sorted(groups)}")
+            done += merged
+            if not merged:
+                break
+        return done
+
     def troops_until_max(self, rounds=6):
         """Train on every idle factory, merge troops, repeat until a round merges nothing."""
         for i in range(rounds):
@@ -644,8 +1083,8 @@ class Bot:
             self.recenter()
             self.train()
             time.sleep(12)                    # a unit takes about 10s
-            self.recenter()
-            n = self.merge_units() or 0
+            self.learn_troops(max_taps=40)
+            n = self.merge_troops() or 0
             self.recenter()
             self.gather_troops()
             log(f"troops round {i + 1}: {n} merges")
@@ -698,12 +1137,12 @@ class Bot:
         self.close_popups()
         log(f"gather: moved {moved} troops toward {cx, cy}")
 
-    def merge_units(self, max_merges=20):
+    def merge_units(self, max_merges=20, only=None):
         """Units and other buildings: tpl_u_*.png; any template with 2+ copies on screen gets a pair merged."""
         done, failed = 0, []
         for _ in range(max_merges):
             img = self.shot()
-            tfiles = sorted(f for f in os.listdir(D) if f.startswith("tpl_u_") and f.endswith(".png"))
+            tfiles = only or sorted(f for f in os.listdir(D) if f.startswith("tpl_u_") and f.endswith(".png"))
             pair = None
             for f in tfiles:
                 if self.cooldown.get(f, 0) > time.time():
@@ -753,10 +1192,6 @@ class Bot:
                 cv2.imwrite(os.path.join(D, name), crop)
                 log(f"learned {name}")
         return done
-
-    def to_base(self):
-        if any("主城" in t for t, _, _ in text(self.shot(), (900, 760, 1040, 829))):
-            self.click(975, 795, wait=4)
 
     def radar_icons(self, img):
         icons = []
@@ -884,6 +1319,13 @@ class Bot:
                 made += 1
         log(f"train: {len(factories)} factories found, {made} presses")
 
+    def train_all(self):
+        import tools
+        tools.train_all(self)
+
+    def merge_factories(self):
+        self.merge_units(only=["tpl_u_factory.png", "tpl_fac_15.png"])
+
     def merge_mines(self):
         for _ in range(8):
             if not self.merge():
@@ -896,20 +1338,16 @@ class Bot:
                 break
 
     def cycle(self):
-        if not self.close_popups():
-            self.to_base()
-            if not self.close_popups():
-                return
-        for name, fn in (("recenter", self.recenter), ("collect", self.collect),
-                         ("build", self.build_both),
-                         ("recenter", self.recenter), ("merge mines", self.merge_mines),
-                         ("recenter", self.recenter), ("merge buildings", self.merge_units),
-                         ("troops", self.troops_until_max),
-                         ("tasks", self.claim_tasks), ("tech", self.tech),
-                         ("radar", self.radar), ("red dots", self.red_dot_sweep),
-                         ("hero recruit", self.hero_recruit), ("bag", self.use_bag_items),
-                         ("alliance", self.alliance), ("mail", self.mail)):
-            self.run_step(name, fn)
+        import scene
+        if not scene.close_popups(self):
+            return
+        # rewards, plus queueing troops in idle factories and shipyards; building and merging run from the page menu.
+        # Every step reads the game's scene (scene.py), nothing is recognised from screenshots.
+        for name, fn in (("collect", scene.collect), ("tasks", scene.claim_tasks), ("radar", scene.radar),
+                         ("red dots", scene.red_dot_sweep), ("hero recruit", scene.hero_recruit),
+                         ("bag", scene.use_bag_items), ("alliance", scene.alliance), ("mail", scene.mail),
+                         ("train", lambda b: b.train_all())):
+            self.run_step(name, lambda f=fn: f(self))
 
 
 if __name__ == "__main__":
@@ -919,10 +1357,16 @@ if __name__ == "__main__":
     while True:
         try:
             bot = bot or Bot()
-            if bot.browser_paused() or os.path.exists(PAUSE):
-                time.sleep(5)
+            paused = bot.browser_paused() or os.path.exists(PAUSE)
+            if bot.job:
+                bot.run_job()
+                continue
+            if paused:
+                time.sleep(3)
                 continue
             bot.cycle()
+        except JobRequested:
+            continue
         except Paused:
             log("paused")
             continue
@@ -932,10 +1376,9 @@ if __name__ == "__main__":
             time.sleep(10)
         if once:
             break
-        for _ in range(18):         # 90s idle, keep the heartbeat fresh for the button label
-            time.sleep(5)
-            try:
-                if bot:
-                    bot.browser_paused()
-            except Exception:
-                bot = None
+        time.sleep(5)
+        try:
+            if bot:
+                bot.browser_paused()
+        except Exception:
+            bot = None

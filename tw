@@ -7,6 +7,9 @@ CHROME="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 
 chrome_up() { curl -s "127.0.0.1:$PORT/json/version" >/dev/null; }
 bot_pid() { pgrep -f "$D/bot.py" | head -1; }
+page_js() { "$PY" -c "import sys; sys.path.insert(0, '$D'); from cdp import Page; print(str(Page().call('Runtime.evaluate', expression=sys.argv[1], returnByValue=True)['result'].get('value')).lower())" "$1" 2>/dev/null; }
+page_paused() { page_js "localStorage.twbot_pause === '1'"; }
+set_page_pause() { page_js "localStorage.twbot_pause = '$1'" >/dev/null; }
 
 start_chrome() {
   if chrome_up; then echo "chrome: already running"; return; fi
@@ -41,10 +44,13 @@ case "$1" in
     tail -5 "$D/bot.log" ;;
   log) tail -f "$D/bot.log" ;;
   toggle)
-    if [ -n "$(bot_pid)" ]; then
-      "$0" stop >/dev/null; msg="挂机已停止，可以自己玩了"
-    else
+    # the process stays up when paused, so the page's building buttons keep working while you play
+    if [ -z "$(bot_pid)" ]; then
       "$0" start >/dev/null; msg="挂机已开启"
+    elif [ -f "$D/PAUSE" ] || [ "$(page_paused)" = "true" ]; then
+      rm -f "$D/PAUSE"; set_page_pause 0; msg="挂机已继续"
+    else
+      touch "$D/PAUSE"; msg="挂机已暂停，可以自己玩了，网页上的建筑按钮照常能用"
     fi
     osascript -e "display notification \"$msg\" with title \"Top War 挂机\""
     echo "$msg" ;;
