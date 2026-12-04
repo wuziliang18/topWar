@@ -126,6 +126,7 @@ class Bot:
         self.p = Page()
         self.install_button()
         self.deadline = None
+        self.cooldown = {}          # template file -> time until which we do not try to merge it
         self._thumb = None
         self._same = 0
         self._clicked = False
@@ -475,12 +476,14 @@ class Bot:
             sc, a, b = min(pairs, key=lambda q: (q[1][0] - q[2][0]) ** 2 + (q[1][1] - q[2][1]) ** 2)
             self.click(*a, wait=0.8)
             self.slow_drag(a, b)
-            time.sleep(2)
+            time.sleep(1.2)
+            toast = "".join(w for w, _, _ in text(self.shot(), (450, 180, 1150, 340)))
+            time.sleep(0.8)
             self.close_popups()
             after = find_pairs(self.shot(), on_map)
             if any(abs(a[0] - x[1][0]) < 15 and abs(a[1] - x[1][1]) < 15 for x in after):
                 failed.append(a)
-                log(f"lookalike {a}->{b} did not merge")
+                log(f"lookalike {a}->{b} did not merge {toast[:30]}")
             else:
                 done += 1
                 log(f"lookalike merge {a}->{b} ({sc:.2f})")
@@ -494,6 +497,8 @@ class Bot:
             tfiles = sorted(f for f in os.listdir(D) if f.startswith("tpl_u_") and f.endswith(".png"))
             pair = None
             for f in tfiles:
+                if self.cooldown.get(f, 0) > time.time():
+                    continue
                 t = cv2.imread(os.path.join(D, f))
                 hits = [(x, y) for x, y, sc in find3(img, t, 0.9, gap=15) if on_map(x, y)
                         and all(abs(x - fx) > 20 or abs(y - fy) > 20 for fx, fy in failed)]
@@ -506,13 +511,19 @@ class Bot:
                 break
             f, a, b, t = pair
             self.slow_drag(a, b)
-            time.sleep(2)
+            time.sleep(1.2)
+            toast = "".join(w for w, _, _ in text(self.shot(), (450, 180, 1150, 340)))
+            time.sleep(0.8)
             self.close_popups()
             still = [(x, y) for x, y, sc in find3(self.shot(), t, 0.9, gap=15)
                      if abs(x - a[0]) < 15 and abs(y - a[1]) < 15]
             if still:
                 failed.append(a)
-                log(f"merge {f} {a}->{b} did not merge")
+                if "级" in toast or "科技" in toast or "解锁" in toast or "上限" in toast:
+                    self.cooldown[f] = time.time() + 1800
+                    log(f"merge {f}: max level for now ({toast[:30]}), retry in 30 min")
+                else:
+                    log(f"merge {f} {a}->{b} did not merge")
                 continue
             log(f"merge {f} {a}->{b}")
             done += 1
