@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+chrome-profile/
+*.png
+!tpl_*.png
+*.log
+bot.out
+_ocr.png
+wid.txt
+PAUSE
