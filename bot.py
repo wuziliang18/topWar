@@ -1,5 +1,5 @@
 """Top War auto bot over CDP (no real mouse). Loop: close popups, collect coins, claim task bar, build gold mines, merge mines."""
-import os, re, time, logging, cv2, numpy as np
+import json, os, re, time, logging, cv2, numpy as np
 from cdp import Page
 from ocr import ocr
 from pairs import find_pairs
@@ -99,13 +99,53 @@ STEP_SECONDS = 180      # one step may not run longer than this
 SAME_LIMIT = 6          # this many clicks in a row with no visible change = stuck
 
 
+# Pause button shown in the page header of the bot Chrome. It only flips localStorage.twbot_pause;
+# the bot reads that flag before every click. __twbotBeat is the bot's heartbeat for the label.
+BUTTON_JS = r"""
+(() => {
+  if (window.__twbotBtn) return;
+  const b = document.createElement('button');
+  window.__twbotBtn = b;
+  b.style.cssText = 'position:fixed;top:14px;left:300px;z-index:2147483647;padding:8px 16px;border:0;' +
+    'border-radius:18px;font:bold 15px sans-serif;color:#fff;cursor:pointer;box-shadow:0 2px 6px rgba(0,0,0,.3)';
+  const paint = () => {
+    const paused = localStorage.twbot_pause === '1';
+    const alive = Date.now() - (window.__twbotBeat || 0) < 300000;
+    b.textContent = !alive ? '挂机脚本未运行' : paused ? '已暂停 · 点我继续' : '挂机中 · 点我暂停';
+    b.style.background = !alive ? '#888' : paused ? '#d9822b' : '#2e9d4f';
+  };
+  b.onclick = () => { localStorage.twbot_pause = localStorage.twbot_pause === '1' ? '0' : '1'; paint(); };
+  const add = () => { if (document.body) { document.body.appendChild(b); paint(); setInterval(paint, 2000); } else setTimeout(add, 500); };
+  add();
+})();
+"""
+
+
 class Bot:
     def __init__(self):
         self.p = Page()
+        self.install_button()
         self.deadline = None
         self._thumb = None
         self._same = 0
         self._clicked = False
+
+    def install_button(self):
+        try:
+            self.p.call("Page.addScriptToEvaluateOnNewDocument", source=BUTTON_JS)
+            self.p.call("Runtime.evaluate", expression=BUTTON_JS)
+        except Exception as e:
+            log(f"button install failed: {e!r}")
+
+    def browser_paused(self):
+        r = self.p.call("Runtime.evaluate", returnByValue=True, expression=(
+            "(window.__twbotBtn || eval(%s), window.__twbotBeat = Date.now(), localStorage.twbot_pause === '1')"
+            % json.dumps(BUTTON_JS)))
+        return bool(r.get("result", {}).get("value"))
+
+    def check(self):
+        if os.path.exists(PAUSE) or self.browser_paused():
+            raise Paused()
 
     def shot(self):
         img = self.p.screenshot()
@@ -119,7 +159,7 @@ class Bot:
         return img
 
     def click(self, x, y, wait=1.0):
-        check_pause()
+        self.check()
         if self.deadline and time.time() > self.deadline:
             raise StepTimeout(f"step ran over {STEP_SECONDS}s")
         self._clicked = True
@@ -366,7 +406,7 @@ class Bot:
         self.close_popups()
 
     def slow_drag(self, a, b):
-        check_pause()
+        self.check()
         c = self.p.call
         c("Input.dispatchMouseEvent", type="mouseMoved", x=a[0], y=a[1])
         c("Input.dispatchMouseEvent", type="mousePressed", x=a[0], y=a[1], button="left", clickCount=1)
@@ -601,17 +641,27 @@ class Bot:
 if __name__ == "__main__":
     import sys
     once = "--once" in sys.argv
+    bot = None
     while True:
-        if os.path.exists(PAUSE):
-            time.sleep(5)
-            continue
         try:
-            Bot().cycle()
+            bot = bot or Bot()
+            if os.path.exists(PAUSE) or bot.browser_paused():
+                time.sleep(5)
+                continue
+            bot.cycle()
         except Paused:
             log("paused")
             continue
         except Exception as e:
             log(f"error: {e!r}")
+            bot = None              # reconnect next round (Chrome restarted, tab reloaded)
+            time.sleep(10)
         if once:
             break
-        time.sleep(90)
+        for _ in range(18):         # 90s idle, keep the heartbeat fresh for the button label
+            time.sleep(5)
+            try:
+                if bot:
+                    bot.browser_paused()
+            except Exception:
+                bot = None
