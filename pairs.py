@@ -16,7 +16,7 @@ def bare_mask(img):
     return (sand | sea).astype(np.uint8)
 
 
-def find_pairs(img, ok_point, patch=30, stride=12, thr=0.88, search=260, ring_min=0.3):
+def find_pairs(img, ok_point, patch=30, stride=12, thr=0.88, search=900, ring_min=0.3):
     g = grass_mask(img)
     bare = bare_mask(img)
     ring = cv2.blur(g.astype(np.float32), (90, 90))      # how much grass around a point
