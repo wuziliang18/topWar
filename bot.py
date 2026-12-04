@@ -294,30 +294,57 @@ class Bot:
                 return True
         return False
 
-    def build(self):
+    BUILD_CARDS = {"兵工厂": 679, "金矿": 800}   # card x in the build panel (OCR misreads 兵工厂)
+
+    def build(self, kind="金矿", n=1):
         self.click(625, 800, wait=2)
-        card = [(x, y) for t, x, y in text(self.shot(), (600, 650, 1020, 829)) if "金矿" in t or "金礦" in t]
-        if card:
-            self.click(card[0][0], card[0][1] - 20, wait=1.5)
-        btn = [(x, y) for t, x, y in text(self.shot(), (600, 650, 1020, 829)) if "点击建造" in t]
+        self.click(self.BUILD_CARDS[kind], 720, wait=1.5)
+        btn = [(x, y) for t, x, y in text(self.shot(), (560, 600, 1060, 829)) if "点击建造" in t]
         if not btn:
-            log("build panel: no 点击建造")
+            log(f"build {kind}: no 点击建造")
             return self.close_build()
         built = 0
         self.click(*btn[0], wait=2)
-        for _ in range(20):
+        for _ in range(n):
             img = self.shot()
             msgs = "".join(t for t, _, _ in text(img, (500, 200, 1100, 320)))
             if "探索" in msgs or "不足" in msgs or "上限" in msgs:
-                log(f"build stop: {msgs}")
+                log(f"build {kind} stop: {msgs}")
                 break
             ok = find(img, T["ok"], 0.8)
             if not ok:
                 break
             self.click(*ok[0], wait=2)
             built += 1
-        log(f"built {built} gold mines")
+        log(f"built {built} {kind}")
         self.close_build()
+        return built
+
+    def build_both(self):
+        """One factory and one mine per cycle; the merge steps that follow combine them."""
+        for kind in ("兵工厂", "金矿"):
+            self.close_popups()
+            self.build(kind, 1)
+
+    def hero_recruit(self):
+        """Free daily pulls in 普通招募 and 技能研究 (5 each). The result page's 招募1次 costs tickets: never pressed."""
+        self.click(1556, 515, wait=2.5)
+        if not any("英雄招募" in t for t, _, _ in text(self.shot(), (600, 740, 1000, 829))):
+            log("hero recruit: no entry")
+            return
+        self.click(870, 770, wait=3)
+        pulls = 0
+        for tab in ((620, 770), (995, 770)):
+            self.click(*tab, wait=2.5)
+            for _ in range(5):
+                words = text(self.shot(), (560, 560, 1040, 700))
+                if not any(t == "免费" for t, _, _ in words) or any("0/5" in t for t, _, _ in words):
+                    break
+                self.click(699, 650, wait=4)
+                if any("点击任意位置关闭" in t for t, _, _ in text(self.shot(), (560, 780, 1040, 829))):
+                    self.click(800, 150, wait=2)
+                pulls += 1
+        log(f"hero recruit: {pulls} free pulls")
 
     def close_build(self):
         img = self.shot()
@@ -528,14 +555,13 @@ class Bot:
             log(f"merge {f} {a}->{b}")
             done += 1
             img = self.shot()
-            find3(img, t, 0.5)
-            h, w = (round(v * LAST_SCALE) for v in t.shape[:2])
+            h = w = 36                     # fixed size: scaling by the match scale shrank templates each round
             crop = img[b[1] - h // 2:b[1] - h // 2 + h, b[0] - w // 2:b[0] - w // 2 + w]
             known = any(find3(crop, cv2.imread(os.path.join(D, g)), 0.85) for g in tfiles
                         if cv2.imread(os.path.join(D, g)).shape[0] <= crop.shape[0])
             hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV) if crop.size else None
             grassy = crop.size and ((hsv[:, :, 0] > 30) & (hsv[:, :, 0] < 60) & (hsv[:, :, 1] > 110)).mean() > 0.45
-            if not known and crop.size and not grassy:
+            if not known and crop.shape[:2] == (36, 36) and not grassy:
                 name = f"tpl_u_auto_{int(time.time())}.png"
                 cv2.imwrite(os.path.join(D, name), crop)
                 log(f"learned {name}")
@@ -658,6 +684,7 @@ class Bot:
         for name, fn in (("recenter", self.recenter), ("collect", self.collect),
                          ("tasks", self.claim_tasks), ("tech", self.tech),
                          ("radar", self.radar), ("red dots", self.red_dot_sweep),
+                         ("build", self.build_both), ("hero recruit", self.hero_recruit),
                          ("recenter", self.recenter), ("train", self.train),
                          ("recenter", self.recenter), ("merge units", self.merge_units),
                          ("merge lookalikes", self.merge_lookalikes),
