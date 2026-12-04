@@ -640,13 +640,12 @@ class Bot:
     def troops_until_max(self, rounds=6):
         """Train on every idle factory, merge troops, repeat until a round merges nothing."""
         for i in range(rounds):
-            self.deadline = time.time() + 600     # train + merge rounds take longer than other steps
+            self.deadline = time.time() + STEP_SECONDS
             self.recenter()
             self.train()
             time.sleep(12)                    # a unit takes about 10s
             self.recenter()
             n = self.merge_units() or 0
-            n += self.merge_lookalikes() or 0
             self.recenter()
             self.gather_troops()
             log(f"troops round {i + 1}: {n} merges")
@@ -729,7 +728,10 @@ class Bot:
                      if abs(x - a[0]) < 15 and abs(y - a[1]) < 15]
             if still:
                 failed.append(a)
-                if "级" in toast or "科技" in toast or "解锁" in toast or "上限" in toast:
+                if "训练中" in toast:              # factory still training: try again next round
+                    self.cooldown[f] = time.time() + 60
+                    log(f"merge {f}: factory busy training")
+                elif "科技" in toast or "解锁" in toast or "上限" in toast or "最高" in toast:
                     self.cooldown[f] = time.time() + 1800
                     log(f"merge {f}: max level for now ({toast[:30]}), retry in 30 min")
                 else:
@@ -857,7 +859,7 @@ class Bot:
         factories = []
         for f in sorted(os.listdir(D)):
             if f.startswith("tpl_fac_") or f == "tpl_u_factory.png":
-                for x, y, _ in find3(img, cv2.imread(os.path.join(D, f)), 0.8, gap=30):
+                for x, y, _ in find3(img, cv2.imread(os.path.join(D, f)), 0.75 if "roof" in f else 0.8, gap=30):
                     if on_map(x, y) and all(abs(x - a) > 30 or abs(y - b) > 30 for a, b in factories):
                         factories.append((x, y))
         # idle factories carry a Z bubble on the roof; the body is just below it
@@ -880,8 +882,7 @@ class Bot:
             for _ in range(per_factory):
                 self.click(tx, oy, wait=1.0)
                 made += 1
-        if made:
-            log(f"train: {made} presses on {len(factories)} factories")
+        log(f"train: {len(factories)} factories found, {made} presses")
 
     def merge_mines(self):
         for _ in range(8):
