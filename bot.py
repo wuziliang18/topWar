@@ -419,7 +419,7 @@ class Bot:
     def mail(self):
         """Mail categories with a red dot: 一键领取 if present, then 全部已读."""
         self.click(1556, 640, wait=2.5)
-        if not any("邮件" in t for t, _, _ in text(self.shot(), (700, 70, 900, 110))):
+        if not any("邮件" in t for t, _, _ in text(self.shot(), (640, 62, 960, 118))):
             return self.close_popups()
         rows = [y for x, y in red_dots(self.shot(), (900, 140, 1010, 700))]
         for y in rows:
@@ -531,7 +531,7 @@ class Bot:
 
     def zoom_fix(self):
         """Keep the map zoom near the one the templates were cut at (flask bubble ~30px)."""
-        for _ in range(4):
+        for _ in range(8):
             img = self.shot()
             hits = find3(img, T["flask"], 0.68)
             if not hits:
@@ -758,6 +758,10 @@ class Bot:
                 for x, y, _ in find3(img, cv2.imread(os.path.join(D, f)), 0.8, gap=30):
                     if on_map(x, y) and all(abs(x - a) > 30 or abs(y - b) > 30 for a, b in factories):
                         factories.append((x, y))
+        # idle factories carry a Z bubble on the roof; the body is just below it
+        for x, y, _ in find3(img, cv2.imread(os.path.join(D, "tpl_z.png")), 0.75, gap=30):
+            if on_map(x, y + 30) and all(abs(x - a) > 30 or abs(y + 30 - b) > 30 for a, b in factories):
+                factories.append((x, y + 30))
         made = 0
         for fx, fy in factories:
             near = []
