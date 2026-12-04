@@ -451,8 +451,17 @@ class Bot:
             time.sleep(1.2)
         return True
 
-    def merge_lookalikes(self, max_merges=8):
+    def troop_view(self):
+        """Pan so the troop area (left of and below HQ) fills the screen, then zoom in two notches."""
+        self.recenter(target=(1050, 300))
+        for _ in range(2):
+            self.p.call("Input.dispatchMouseEvent", type="mouseWheel", x=600, y=550, deltaX=0, deltaY=-120)
+            time.sleep(0.8)
+        time.sleep(0.8)
+
+    def merge_lookalikes(self, max_merges=20):
         """Template-free: any two identical things on grass get merged. A pair that does not merge is skipped."""
+        self.troop_view()
         failed, done = [], 0
         for _ in range(max_merges + 4):
             if done >= max_merges:
@@ -463,7 +472,7 @@ class Bot:
                      if all(abs(a[0] - fa[0]) > 25 or abs(a[1] - fa[1]) > 25 for fa in failed)]
             if not pairs:
                 break
-            sc, a, b = pairs[0]
+            sc, a, b = min(pairs, key=lambda q: (q[1][0] - q[2][0]) ** 2 + (q[1][1] - q[2][1]) ** 2)
             self.click(*a, wait=0.8)
             self.slow_drag(a, b)
             time.sleep(2)

@@ -7,8 +7,18 @@ def grass_mask(img):
     return ((hsv[:, :, 0] > 30) & (hsv[:, :, 0] < 60) & (hsv[:, :, 1] > 100) & (hsv[:, :, 2] > 90)).astype(np.uint8)
 
 
-def find_pairs(img, ok_point, patch=30, stride=12, thr=0.93, search=260):
+def bare_mask(img):
+    """Sand or sea: a drag that starts there pans the map instead of moving a unit."""
+    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+    hue, sat, val = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+    sand = (hue >= 12) & (hue <= 30) & (sat < 150) & (val > 170)
+    sea = (hue >= 80) & (hue <= 110) & (sat > 60)
+    return (sand | sea).astype(np.uint8)
+
+
+def find_pairs(img, ok_point, patch=30, stride=12, thr=0.88, search=260, ring_min=0.3):
     g = grass_mask(img)
+    bare = bare_mask(img)
     ring = cv2.blur(g.astype(np.float32), (90, 90))      # how much grass around a point
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
     H, W = g.shape
@@ -16,10 +26,10 @@ def find_pairs(img, ok_point, patch=30, stride=12, thr=0.93, search=260):
     cands = []
     for y in range(h + 70, H - h, stride):
         for x in range(h, W - h, stride):
-            if not ok_point(x, y) or ring[y, x] < 0.45:
+            if not ok_point(x, y) or ring[y, x] < ring_min:
                 continue
             p = g[y - h:y + h, x - h:x + h]
-            if p.mean() > 0.3:
+            if p.mean() > 0.3 or bare[y - h:y + h, x - h:x + h].mean() > 0.5:
                 continue
             sd = gray[y - h:y + h, x - h:x + h].std()
             if sd > 28:
@@ -36,7 +46,7 @@ def find_pairs(img, ok_point, patch=30, stride=12, thr=0.93, search=260):
         _, mx, _, loc = cv2.minMaxLoc(r)
         if mx >= thr:
             bx, by = loc[0] + x0 + h, loc[1] + y0 + h
-            if ok_point(bx, by) and ring[by, bx] >= 0.45:
+            if ok_point(bx, by) and ring[by, bx] >= ring_min and bare[by - h:by + h, bx - h:bx + h].mean() <= 0.5:
                 pairs.append((mx, (x, y), (bx, by)))
     pairs.sort(reverse=True)
     return pairs
