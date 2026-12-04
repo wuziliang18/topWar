@@ -8,7 +8,11 @@ TMP = os.path.join(D, "_ocr.png")
 logging.basicConfig(filename=os.path.join(D, "bot.log"), level=logging.INFO,
                     format="%(asctime)s %(message)s", datefmt="%m-%d %H:%M:%S")
 log = logging.info
-T = {n: cv2.imread(os.path.join(D, f"tpl_{n}.png")) for n in ("coin", "coin2", "x", "back", "mine", "ok", "flask", "x2")}
+T = {n: cv2.imread(os.path.join(D, f"tpl_{n}.png")) for n in ("coin", "coin2", "x", "back", "mine", "ok", "flask", "x2", "back2")}
+# panels the bot must not work in: battles, hero draws, shops. Title text, matched by substring.
+IGNORE = ("沙盘演习", "每日军情", "战锤入侵", "商店", "充值", "礼包", "竞技", "远征")
+CLAIM = ("领取奖励", "领取", "一键领取", "全部领取", "免费领取", "领取全部", "确定", "好的", "收下", "点击领取")
+MONEY = ("充值", "购买", "钻石", "JPY", "USD", "$", "¥", "元")
 BAD = ("战斗", "充值", "购买", "钻石", "招募")  # never click areas with these words
 
 
@@ -82,37 +86,147 @@ def check_pause():
         raise Paused()
 
 
+class StepTimeout(Exception):
+    pass
+
+
+class Stuck(Exception):
+    pass
+
+
+STEP_SECONDS = 180      # one step may not run longer than this
+SAME_LIMIT = 6          # this many clicks in a row with no visible change = stuck
+
+
 class Bot:
     def __init__(self):
         self.p = Page()
+        self.deadline = None
+        self._thumb = None
+        self._same = 0
+        self._clicked = False
 
     def shot(self):
-        return self.p.screenshot()
+        img = self.p.screenshot()
+        th = cv2.resize(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), (160, 90)).astype(int)
+        if self._clicked and self._thumb is not None:
+            self._same = self._same + 1 if np.abs(th - self._thumb).mean() < 1.5 else 0
+            if self._same >= SAME_LIMIT:
+                self._same = 0
+                raise Stuck(f"{SAME_LIMIT} clicks without any change on screen")
+        self._thumb, self._clicked = th, False
+        return img
 
     def click(self, x, y, wait=1.0):
         check_pause()
+        if self.deadline and time.time() > self.deadline:
+            raise StepTimeout(f"step ran over {STEP_SECONDS}s")
+        self._clicked = True
         self.p.click(x, y)
         time.sleep(wait)
 
+    def claim_buttons(self, img):
+        words = text(img, (560, 110, 1040, 829))
+        if any(m in t for t, _, _ in words for m in ("JPY", "USD", "购买", "充值")) and \
+                not any(t.strip() in ("领取", "领取奖励", "一键领取") for t, _, _ in words):
+            return []
+        return [(x, y) for t, x, y in words if t.strip() in CLAIM or
+                (t.strip().startswith("免费") and len(t.strip()) <= 6)]
+
+    def panel_claim(self, max_steps=20):
+        """Inside an opened panel: press claim buttons that still work, then visit tabs with red dots."""
+        claimed, visited, dead = 0, [], []
+        for _ in range(max_steps):
+            img = self.shot()
+            if self.at_base(img):
+                break
+            btn = [b for b in self.claim_buttons(img)
+                   if all(abs(b[0] - x) > 30 or abs(b[1] - y) > 20 for x, y in dead)]
+            if btn:
+                self.click(*btn[0], wait=1.5)
+                after = self.shot()
+                msg = "".join(t for t, _, _ in text(after, (585, 250, 1015, 450)))
+                still = [b for b in self.claim_buttons(after)
+                         if abs(b[0] - btn[0][0]) < 30 and abs(b[1] - btn[0][1]) < 20]
+                if "没有" in msg or "不足" in msg or "未达" in msg or still:
+                    dead.append(btn[0])
+                else:
+                    claimed += 1
+                    # reward popup: dismiss with its own confirm if any
+                    for t, x, y in text(self.shot(), (560, 300, 1040, 829)):
+                        if t.strip() in ("好的", "确定"):
+                            self.click(x, y, wait=1.2)
+                            break
+                continue
+            if any(k in self.title(img) for k in IGNORE):
+                break
+            dots = [d for d in red_dots(img, (585, 110, 1015, 270))
+                    if all(abs(d[0] - a) > 25 or abs(d[1] - b) > 25 for a, b in visited)]
+            if not dots:
+                break
+            d = dots[0]
+            visited.append(d)
+            dead = []                       # new tab, buttons may differ
+            self.click(d[0] - 30, d[1] + 18, wait=2)
+        return claimed
+
+    def red_dot_sweep(self):
+        """HUD icons with red dots: open each, claim what is free, close."""
+        img = self.shot()
+        icons = []
+        for x, y in red_dots(img, (0, 60, 1600, 760)):
+            if x > 1470 and y < 125:          # shop
+                continue
+            if 180 < x < 320 and y < 100:     # diamond counter
+                continue
+            if x > 1500 or x < 80:            # right / left HUD columns
+                icons.append((x - 22, y + 22))
+            elif 655 < x < 700 and y > 660:   # task list icon (the one left of it is battle modes)
+                icons.append((x - 18, y + 18))
+        total = 0
+        for ix, iy in icons:
+            self.click(ix, iy, wait=2.5)
+            name = self.title()
+            if any(k in name for k in IGNORE):
+                log(f"red dot {ix},{iy} {name}: ignored")
+                self.close_popups()
+                continue
+            got = self.panel_claim()
+            words = [t for t, _, _ in text(self.shot(), (585, 65, 1015, 110))]
+            log(f"red dot {ix},{iy} {''.join(words)[:12]}: claimed {got}")
+            total += got
+            self.close_popups()
+        return total
+
     def at_base(self, img=None):
         img = self.shot() if img is None else img
-        return any("建造" in t or "世界" in t for t, _, _ in text(img, (560, 760, 1040, 830)))
+        words = text(img, (560, 760, 1040, 830))
+        return any(t.strip() == "建造" and x < 700 for t, x, _ in words)
+
+    def title(self, img=None):
+        img = self.shot() if img is None else img
+        return "".join(t for t, _, _ in text(img, (640, 65, 960, 112)))
 
     def close_popups(self):
-        for _ in range(6):
+        tried = []
+        for _ in range(8):
             img = self.shot()
             if self.at_base(img):
                 return True
-            ok = [(x, y) for t, x, y in text(img, (600, 600, 1000, 760)) if t.strip() == "好的"]
-            hit = ok or find(img, T["x"], 0.8) or find(img, T["x2"], 0.8) or find(img, T["back"], 0.8)
-            if hit:
-                log(f"close popup at {hit[0]}")
-                self.click(*hit[0], wait=1.5)
+            ok = [(x, y) for t, x, y in text(img, (560, 300, 1040, 829)) if t.strip() in ("好的", "确定")][:1]
+            cands = ok + find(img, T["back"], 0.7) + find(img, T["back2"], 0.75) + \
+                find(img, T["x"], 0.8) + find(img, T["x2"], 0.8)
+            cands = [c for c in cands if tried.count(c) < 2]   # a button that did nothing twice is skipped
+            if cands:
+                log(f"close popup at {cands[0]}")
+                tried.append(cands[0])
+                self.click(*cands[0], wait=1.5)
             else:
                 self.p.call("Input.dispatchKeyEvent", type="keyDown", key="Escape", code="Escape", windowsVirtualKeyCode=27)
                 self.p.call("Input.dispatchKeyEvent", type="keyUp", key="Escape", code="Escape", windowsVirtualKeyCode=27)
                 time.sleep(1.5)
-        log("not at base after closing popups")
+                tried = []
+        log("ERROR not at base after closing popups")
         return False
 
     def collect(self):
@@ -315,22 +429,97 @@ class Bot:
                 log(f"learned {name}")
         return done
 
-    def cycle(self):
-        if not self.close_popups():
+    def to_base(self):
+        if any("主城" in t for t, _, _ in text(self.shot(), (900, 760, 1040, 829))):
+            self.click(975, 795, wait=4)
+
+    def radar(self, max_tasks=2):
+        """Radar: free power boost, then ally-help tasks (costs radar energy only)."""
+        hit = find(self.shot(), cv2.imread(os.path.join(D, "tpl_radar.png")), 0.7)
+        if not hit:
+            log("radar: bubble not visible")
             return
-        self.recenter()
-        self.collect()
-        for _ in range(6):
-            if not self.claim_task():
+        self.click(*hit[0], wait=2.5)
+        img = self.shot()
+        if not any("雷达" in t for t, _, _ in text(img, (700, 70, 900, 110))):
+            log("radar: panel did not open")
+            return self.close_popups()
+        words = text(img, (840, 630, 1000, 690))
+        if any("功率" in t for t, _, _ in words) and any("免费" in t for t, _, _ in words):
+            self.click(916, 657, wait=2)
+            log("radar: free power boost")
+        avatar = cv2.imread(os.path.join(D, "tpl_radar_avatar.png"))
+        sent = 0
+        for _ in range(max_tasks):
+            img = self.shot()
+            if not any("雷达" in t for t, _, _ in text(img, (700, 70, 900, 110))):
                 break
-        self.tech()
-        self.recenter()
-        self.merge_units()
-        self.recenter()
+            av = [(x, y) for x, y in find(img, avatar, 0.75) if 600 < x < 1000 and 170 < y < 540]
+            if not av:
+                log("radar: no tasks on screen")
+                break
+            self.click(*av[0], wait=2)
+            words = text(self.shot(), (620, 200, 980, 680))
+            go = [(x, y) for t, x, y in words if t == "前往"]
+            kind = next((t for t, x, y in words if "任务" in t), "?")
+            if not go:
+                log(f"radar: no 前往 for {kind}")
+                break
+            self.click(*go[0], wait=4)
+            words = text(self.shot(), (560, 150, 1040, 600))
+            act = [(x, y) for t, x, y in words if "互助" in t]
+            if act:
+                self.click(*act[0], wait=3)
+                sent += 1
+                log(f"radar: {kind} sent")
+            else:
+                log(f"radar: {kind} unknown buttons {[t for t, _, _ in words][:12]}")
+            self.to_base()
+            hit = find(self.shot(), cv2.imread(os.path.join(D, "tpl_radar.png")), 0.7)
+            if not hit:
+                break
+            self.click(*hit[0], wait=2.5)
+        self.close_popups()
+        return sent
+
+    def run_step(self, name, fn):
+        self.deadline = time.time() + STEP_SECONDS
+        self._same = 0
+        try:
+            fn()
+        except (StepTimeout, Stuck) as e:
+            log(f"ERROR step {name}: {e}; skipping to next step")
+            self.deadline = None
+            try:
+                self.to_base()
+                self.close_popups()
+            except (StepTimeout, Stuck):
+                pass
+        finally:
+            self.deadline = None
+
+    def merge_mines(self):
         for _ in range(8):
             if not self.merge():
                 break
             self.claim_task()
+
+    def claim_tasks(self):
+        for _ in range(6):
+            if not self.claim_task():
+                break
+
+    def cycle(self):
+        if not self.close_popups():
+            self.to_base()
+            if not self.close_popups():
+                return
+        for name, fn in (("recenter", self.recenter), ("collect", self.collect),
+                         ("tasks", self.claim_tasks), ("tech", self.tech),
+                         ("radar", self.radar), ("red dots", self.red_dot_sweep),
+                         ("recenter", self.recenter), ("merge units", self.merge_units),
+                         ("recenter", self.recenter), ("merge mines", self.merge_mines)):
+            self.run_step(name, fn)
 
 
 if __name__ == "__main__":
