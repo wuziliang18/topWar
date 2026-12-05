@@ -1,8 +1,10 @@
-"""Talk to the dedicated Chrome via DevTools Protocol: screenshot + click without touching the real mouse."""
+"""Talk to the dedicated Chrome via DevTools Protocol: run JS in the game page and click without touching the real
+mouse. `python cdp.py shot a.png` saves a screenshot for a human to look at."""
 import base64, itertools, json, sys, time, urllib.request
-import cv2, numpy as np, websocket
+import websocket
 
 PORT = 9333
+
 
 class Page:
     def __init__(self):
@@ -21,34 +23,12 @@ class Page:
                     raise RuntimeError(f"{method}: {msg['error']}")
                 return msg.get("result", {})
 
-    def screenshot(self):
-        """BGR image in CSS pixels (scale 1)."""
-        m = self.call("Page.getLayoutMetrics")["cssVisualViewport"]
-        data = self.call("Page.captureScreenshot", format="png",
-                         clip={"x": 0, "y": 0, "width": m["clientWidth"], "height": m["clientHeight"], "scale": 1})["data"]
-        img = cv2.imdecode(np.frombuffer(base64.b64decode(data), np.uint8), cv2.IMREAD_COLOR)
-        if img.shape[1] != round(m["clientWidth"]):  # retina capture comes back at device pixels
-            img = cv2.resize(img, (round(m["clientWidth"]), round(m["clientHeight"])), interpolation=cv2.INTER_AREA)
-        return img
-
     def click(self, x, y):
         for t in ("mouseMoved", "mousePressed", "mouseReleased"):
             self.call("Input.dispatchMouseEvent", type=t, x=x, y=y, button="left" if t != "mouseMoved" else "none", clickCount=1)
             time.sleep(0.05)
 
-    def drag(self, x1, y1, x2, y2, steps=15):
-        self.call("Input.dispatchMouseEvent", type="mouseMoved", x=x1, y=y1)
-        self.call("Input.dispatchMouseEvent", type="mousePressed", x=x1, y=y1, button="left", clickCount=1)
-        for k in range(1, steps + 1):
-            self.call("Input.dispatchMouseEvent", type="mouseMoved", x=x1 + (x2 - x1) * k / steps,
-                      y=y1 + (y2 - y1) * k / steps, button="left", buttons=1)
-            time.sleep(0.03)
-        self.call("Input.dispatchMouseEvent", type="mouseReleased", x=x2, y=y2, button="left", clickCount=1)
 
-if __name__ == "__main__":
-    p = Page()
-    if sys.argv[1] == "click":
-        p.click(float(sys.argv[2]), float(sys.argv[3])); time.sleep(float(sys.argv[5]) if len(sys.argv) > 5 else 1.5)
-        cv2.imwrite(sys.argv[4], p.screenshot())
-    elif sys.argv[1] == "shot":
-        cv2.imwrite(sys.argv[2], p.screenshot())
+if __name__ == "__main__" and sys.argv[1:2] == ["shot"]:
+    png = Page().call("Page.captureScreenshot", format="png")["data"]
+    open(sys.argv[2], "wb").write(base64.b64decode(png))

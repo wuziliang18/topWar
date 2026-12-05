@@ -12,11 +12,12 @@
     const x = r.left + r.width / 2 + (w.x - cw.x) * k, y = r.top + r.height / 2 - (w.y - cw.y) * k;
     const c = n.getComponent('BuildingItem'), a = n.getComponent('ArmyItem');
     if (c && c._cfgData) {
-      const free = cc.find('ContentNode/BuildingFreeNode', n);   // the Z bubble: an army building with nothing queued
+      // an army building's production queue: 0 = idle (it can merge and train), undefined for other buildings
+      const d = c.BuildingData || c._BuildingData, queue = d ? d.CurProductNum : undefined;
       out.push({group: c._cfgData.group, prefab: c._cfgData.prefab, level: c._Level, pos: c._Pos,
-                id: String(c._UserBuildingId), merge: !!c.MergeEnable, idle: !!(free && free.active), x, y});
+                id: String(c._UserBuildingId), merge: !!c.MergeEnable, idle: queue === 0, queue, x, y});
     }
-    else if (a)                                           // troops: 'army101' tanks, 'army201' ships
+    else if (a)                                           // troops: 'army101' tanks, 'army201' ships, 'army301' planes
       // Normal is false while a fresh unit is still faded in (just trained): it cannot be merged yet
       out.push({group: 'army' + a._GroupId, level: a._Level, pos: a._Pos, id: String(a._Id),
                 merge: !!a.MergeEnable, ready: a.Normal !== false, x, y});

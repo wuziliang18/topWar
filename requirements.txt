@@ -1,8 +1,1 @@
-mss==10.2.0
-numpy==2.5.5
-opencv-python==5.1.0.95
-PyAutoGUI==0.9.54
-pyobjc-framework-ApplicationServices==13.1
-pyobjc-framework-Quartz==13.1
-pyobjc-framework-Vision==13.1
 websocket-client==1.9.2

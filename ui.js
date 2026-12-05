@@ -2,12 +2,32 @@
 // Also the open windows. layer: the UICanvas layer it sits in (PopLayer/UILayer = an open window, MainUIWrapper = the HUD) or 'map'.
 (() => {
   const r = cc.game.canvas.getBoundingClientRect(), d = cc.view.getDesignResolutionSize();
+  // the node's own box in world space (getBoundingBoxToWorld also takes in every child)
+  const box = n => {
+    const a = n.convertToWorldSpaceAR(cc.v2(-n.anchorX * n.width, -n.anchorY * n.height));
+    const b = n.convertToWorldSpaceAR(cc.v2((1 - n.anchorX) * n.width, (1 - n.anchorY) * n.height));
+    return cc.rect(Math.min(a.x, b.x), Math.min(a.y, b.y), Math.abs(b.x - a.x), Math.abs(b.y - a.y));
+  };
+  // the middle of that box, not the anchor: tab toggles anchor at an edge and a click there misses
+  const mid = n => {
+    const b = box(n);
+    return b.width > 0 && b.height > 0 ? cc.v2(b.x + b.width / 2, b.y + b.height / 2) : n.convertToWorldSpaceAR(cc.v2(0, 0));
+  };
   const spot = n => {
     const cam = cc.Camera.findCamera(n);
     if (!cam) return null;
-    const cw = cam.node.convertToWorldSpaceAR(cc.v2(0, 0)), w = n.convertToWorldSpaceAR(cc.v2(0, 0));
+    const cw = cam.node.convertToWorldSpaceAR(cc.v2(0, 0)), w = mid(n);
     const k = cam.zoomRatio * r.height / d.height;
     return [Math.round(r.left + r.width / 2 + (w.x - cw.x) * k), Math.round(r.top + r.height / 2 - (w.y - cw.y) * k)];
+  };
+  // a node scrolled out of a masked view (tab strips, lists) is drawn nowhere: a click there hits what is behind
+  const clipped = n => {
+    const w = mid(n);
+    for (let p = n.parent; p; p = p.parent) {
+      const m = p.getComponent(cc.Mask);
+      if (m && m.enabledInHierarchy && !box(p).contains(w)) return true;
+    }
+    return false;
   };
   const texts = n => {
     const out = [];
@@ -38,16 +58,20 @@
       wins.push(c ? (c.children.find(x => x.active) || w).name : w.name);
     }
   }
+  // the game's message boxes (确认使用… 取消/确定) sit in their own node under the scene, outside UICanvas
+  const boxes = cc.director.getScene().children.filter(c => c !== u && c.name !== 'Canvas' && c.activeInHierarchy)
+    .map(c => c.getComponentInChildren('MsgBoxComponent')).filter(m => m && m.node.activeInHierarchy).map(m => m.node);
+  for (const m of boxes) wins.push('MsgBox');
   const out = [];
-  for (const root of [u, cc.find('Canvas')]) {
+  for (const root of [u, cc.find('Canvas'), ...boxes]) {
     if (!root) continue;
     for (const b of root.getComponentsInChildren(cc.Button)) {
       const n = b.node;
       if (!n.activeInHierarchy || !b.interactable || !b.enabledInHierarchy) continue;
       const s = spot(n);
       if (!s) continue;
-      const on = s[0] >= r.left && s[0] <= r.right && s[1] >= r.top && s[1] <= r.bottom;   // off-screen map buttons too
-      out.push({name: n.name, text: texts(n), layer: layerOf(n), path: path(n), red: red(n), on, x: s[0], y: s[1]});
+      const clip = clipped(n), on = s[0] >= r.left && s[0] <= r.right && s[1] >= r.top && s[1] <= r.bottom && !clip;   // off-screen map buttons too
+      out.push({name: n.name, text: texts(n), layer: boxes.includes(root) ? 'MsgBox' : layerOf(n), path: path(n), red: red(n), on, clip, x: s[0], y: s[1]});
     }
   }
   // wins: open windows bottom to top, by their content panel's name (BagPanel, RadarTaskPrefab ...)
