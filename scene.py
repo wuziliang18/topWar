@@ -106,6 +106,14 @@ CLOSE_NODE_JS = """((name, close) => {
 })(%s, %s)"""
 
 
+def unlock_claim(wins, win, close):
+    """The buttons to close the top window with: close, except on 解锁新兵种 (a merge reached a new unit level), whose
+    领取士兵 is free from 军级 1 and comes first."""
+    if wins[-1:] != ["UnlockNewArmyPanel"]:
+        return close
+    return [i for i in win if i["text"].strip() == "领取士兵" and safe(i)] or close
+
+
 def close_popups(b):
     """Close windows from the top one down until the home island shows; True when it does."""
     for _ in range(10):
@@ -118,7 +126,7 @@ def close_popups(b):
         on = [i for i in s["buttons"] if i["on"]]
         # on the world map 主城 goes home whatever small popups (a city's info card) are open over it. Not over
         # NBattleMain: 主城 does nothing there and the lineup below has to come off first
-        if s["world"] and not any(w for w in s["wins"] if w.startswith(("prefabWorldUIRadar", "UIFrameDialog", "prefabMonsterSearchNew", "openBuildingViewPrefab", "TruckMainPanel", "NBattleMain"))):
+        if s["world"] and not any(w for w in s["wins"] if w.startswith(("prefabWorldUIRadar", "UIFrameDialog", "prefabMonsterSearchNew", "openBuildingViewPrefab", "TruckMainPanel", "NBattleMain", "AutoHuntSettingPanel"))):
             home = next((i for i in on if i["name"] == "btn_Home"), None)
             if home:
                 b.click(home["x"], home["y"], wait=0.5)
@@ -151,6 +159,7 @@ def close_popups(b):
         close = [i for i in win if CLOSE_NAME.match(i["name"])]
         if s["wins"][-1:] == ["NBattleMain"]:           # its back arrow, top left; BLOCK does not close it
             close = [i for i in win if i["path"].endswith("NBattleMain/ui/BattlePanel/Top/button")] or close
+        close = unlock_claim(s["wins"], win, close)
         if s["wins"][-1:] == ["MineCaveHomePanel"]:     # its BLOCK tap lands on a mine slot and opens it: back out
             close = [i for i in win if i["path"].endswith("MineCaveHomePanel/title/backBtn")] or close
         block = [i for i in win if i["name"] in ("BLOCK", "bgMask", "mask")]
@@ -776,27 +785,63 @@ def hunt_march(b):
 
 
 AUTO_HUNT_JS = """(() => {
-  // 自动打野 (a month-card perk): true while a queue of it is hunting
-  try { return !!__require('MonthCardController').default.Instance.isAutoHunting(); } catch (e) { return null; }
+  // 自动打野 (a month-card perk): active while its time lasts, hunting while a queue of it is out. A queue stops for
+  // good when 体力 runs out; 一键出征 in its settings sends it again
+  try { const M = __require('MonthCardController').default.Instance;
+        let D = null; for (const n of ['GameData', 'DataCenter', 'DATA']) { try { const x = __require(n); if (x.DATA) { D = x.DATA; break; } } catch (e) {} }
+        const e = D && D.UserData._energys.find(x => x._type === 1);     // 体力
+        return {active: !!M.autoHuntActive(), hunting: !!M.isAutoHunting(), energy: e ? e._point : 0}; } catch (e) { return null; }
 })()"""
+AUTO_HUNT_RESTART = 25      # 体力 to send 自动打野 out again with: five attacks
+
+
+def auto_hunt_restart(b, energy):
+    """Send the stopped 自动打野 out again: 搜索 → 自动打野 → 一键出征 of queue 1."""
+    if not open_search(b, "toggle1", "敌军"):
+        return log("hunt: 自动打野 search panel did not open")
+    a = find(b, "win", name="AutoHuntSetting")
+    if not a or "AutoHuntSettingPanel" not in press(b, a, wait=1.8):
+        close_popups(b)
+        return log("hunt: 自动打野 settings did not open")
+    starts = [i for i in buttons(b, "win") if i["name"] == "btn_start" and i["text"].strip() == "一键出征"]
+    if not starts:
+        close_popups(b)
+        return log(f"hunt: 自动打野 has no 一键出征 ({energy} 体力)")
+    press(b, starts[0], wait=2.0)   # one queue is set up; the others are left to the player
+    if march_refused(b):
+        log(f"hunt: 自动打野 not sent, no free march queue ({energy} 体力)")
+    else:
+        log(f"hunt: 自动打野 sent again with {energy} 体力")
+    close_popups(b)
 
 
 def hunt(b):
     """黑暗军团 of the commander's level plus 设置's 打怪比我高几级 (the slider stops at the highest level unlocked), the
     nearest one the search finds, while 体力 stays above 设置's 打怪保留体力 and a march queue is free: 搜索 → 敌军 → level → 搜索 → 攻击 (5 体力, never 攻击5次) → 出征 with the strongest units (hunt_march), none while the
     enemy is stronger. Off unless
-    设置's 自动打同级黑暗军团 is on (the user asked for these fights)."""
+    设置's 自动打同级黑暗军团 is on (the user asked for these fights). While the game's 自动打野 lasts none of this runs:
+    its stopped queue is sent out again instead (auto_hunt_restart), whatever that switch says."""
     import tools
     global _hunt_last
-    if not b.on("hunt") or time.time() - _hunt_last < HUNT_EVERY or time.time() < _march_full_until:
+    if time.time() - _hunt_last < HUNT_EVERY or time.time() < _march_full_until:
         return
-    _hunt_last = time.time()
-    # the game's own 自动打野 spends the same 体力 on the same monsters: leave it to that while it runs
+    # the game's own 自动打野 spends the same 体力 on the same monsters: while its time lasts the 体力 is its own,
+    # and once 体力 is back a stopped queue is sent out again (the player set it up, whatever 设置 says)
     auto = b.p.call("Runtime.evaluate", expression=AUTO_HUNT_JS, returnByValue=True)["result"].get("value")
-    if auto:
-        return log("hunt: 自动打野 is running, skipped")
+    if auto and auto["active"]:
+        _hunt_last = time.time()
+        if auto["hunting"]:
+            return log("hunt: 自动打野 is running, skipped")
+        energy = auto["energy"]
+        if energy < AUTO_HUNT_RESTART:
+            return log(f"hunt: 自动打野 stopped, waiting for 体力 ({energy}/{AUTO_HUNT_RESTART})")
+        to_world(b)
+        return auto_hunt_restart(b, energy)
     if auto is None:
         log("hunt: 自动打野 state unreadable, hunting anyway")
+    if not b.on("hunt"):
+        return
+    _hunt_last = time.time()
     keep = tools.setting(b, "hunt_keep")
     to_world(b)
     sent = 0
@@ -1174,7 +1219,7 @@ def close_popups_until(b, name):
         if not w or w[-1] == name:
             return
         win = buttons(b, "win")
-        close = [i for i in win if CLOSE_NAME.match(i["name"]) or i["name"] == "BLOCK"]
+        close = unlock_claim(w, win, [i for i in win if CLOSE_NAME.match(i["name"]) or i["name"] == "BLOCK"])
         if w[-1] == "MsgBox":
             close = [i for i in win if i["layer"] == "MsgBox" and i["text"] == "取消"]
         if not close:
@@ -1459,28 +1504,34 @@ def hq_tech(b):
     if "HeadquartersPanelOld" not in wins(b):
         return close_popups(b)
     done = []
+    # the red dot marks a researchable tech; a research can light the next one, so the list is read again after each
     tried = set()
-    while True:     # a researched tech lights the next one down (金矿合成 then 金矿建造): read again after each
-        t = next((i for i in read(b)["buttons"] if i["name"] == "ItemBtn" and i["red"] and i["path"] not in tried
-                  and "HeadquartersPanelOld" in i["path"]), None)     # the red dot: researchable
-        if not t or "HeadquartersPanelOld" not in wins(b):
+    for _ in range(10):         # the list fills in a moment after the panel opens
+        if any(i["name"] == "ItemBtn" for i in read(b)["buttons"]):
             break
-        if not t["on"]:         # rows below the fold (301000 on): drag the list up until it shows
-            for _ in range(3):
-                tools.drag(b, (800, 640), (800, 350))
-                time.sleep(0.8)
-                t = next((i for i in buttons(b, "win") if i["path"] == t["path"] and i["on"]), t)
-                if t["on"]:
-                    break
-            if not t["on"]:
-                tried.add(t["path"])
-                continue
+        time.sleep(0.5)
+    for _ in range(40):
+        items = [i for i in read(b)["buttons"] if i["name"] == "ItemBtn" and i["layer"] == "PopLayer" and i["red"]
+                 and i["path"] not in tried]       # paths come shortened: the panel name is not in them
+        if not items or "HeadquartersPanelOld" not in wins(b):
+            break
+        t = items[0]
         tried.add(t["path"])
+        for _ in range(3):      # rows off screen (301000 on, or the top row once scrolled): drag them in
+            if t["on"]:
+                break
+            up = t["y"] > 400
+            tools.drag(b, (800, 640) if up else (800, 350), (800, 350) if up else (800, 640))
+            time.sleep(0.8)
+            t = next((i for i in read(b)["buttons"] if i["path"] == t["path"]), t)
+        if not t["on"]:
+            continue
         b.click(t["x"], t["y"], wait=1.0)
         go = find(b, "win", name="btnResearch")
-        if go and "研究" in go["text"] and "立即" not in go["text"] and not PAID_TEXT.search(go["text"]):
+        if go and go["text"].strip() == "研究科技" and not PAID_TEXT.search(tips(b)):
             press(b, go, wait=1.5)
             done.append(t["path"].split("/")[-3])
+            tried.clear()
         close_popups_until(b, "HeadquartersPanelOld")
     lv = b.p.call("Runtime.evaluate", expression=HQ_LEVEL_JS, returnByValue=True)["result"].get("value") or {}
     unit_tech.update({k: v for k, v in lv.items() if k in BAG_PICK})
