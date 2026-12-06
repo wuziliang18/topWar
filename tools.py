@@ -266,10 +266,14 @@ def fits(a, t):
 
 
 def merge_pair(b, kind, a, t):
-    """Drag a onto t (same kind and level). "ok" when the game made one building a level higher; otherwise "far",
+    """Drag a onto t (same kind and level). "ok" when the game made one building a level higher; otherwise "gone" (either is no longer there at
+    that level), "far",
     ("covered", ids), "away", "capped" (the game named a level cap) or "failed"."""
     b.close_popups()
     lv = t["level"]
+    # 快速合成 merges a dragged pair's same-level neighbours too: a planned pair may already be gone
+    if any((find(b, kind, j["id"]) or {}).get("level") != lv for j in (a, t)):
+        return "gone"
     # a pair that does not fit on one screen is left for the player: dragging across screens does not work
     a, t = pan_pair_into_view(b, kind, a, t)
     if not (a and t):
@@ -420,6 +424,8 @@ def merge_kind(b, kind, only=None, limit=60):
             if cap is not None and lv == cap:
                 probed = True
                 _cap_probed[kind] = time.time()
+            if res == "gone":               # taken by 快速合成 with an earlier pair: plan again from what is left
+                break
             if res == "ok":
                 merged += 1
                 if cap is not None and lv >= cap:   # the cap went up: find the new one

@@ -9,6 +9,12 @@ logging.basicConfig(filename=os.path.join(D, "bot.log"), level=logging.INFO,
 log = logging.info
 
 
+def notify(msg, title):
+    """Mac notification. json.dumps quotes the AppleScript for the shell; "$" is dropped so the shell expands nothing."""
+    os.system("osascript -e %s >/dev/null 2>&1 &" % json.dumps(
+        f'display notification "{msg}" with title "{title}"', ensure_ascii=False).replace("$", ""))
+
+
 def on_map(x, y):
     """Point is on the playfield, not under the HUD."""
     if y < 160 and x < 320 or y < 90 or y > 805:
@@ -300,8 +306,7 @@ class Bot:
             js("window.__twbotJobNow = ''; localStorage.removeItem('twbot_job_stop');"
                " window.__twbotJobDone = {t: Date.now(), ok: %s, result: %s, job: %s}"
                % ("true" if result == "完成" else "false", json.dumps(result), json.dumps(job)))
-            os.system("osascript -e %s >/dev/null 2>&1 &" % json.dumps(
-                f'display notification "{msg}" with title "Top War 建筑工具"', ensure_ascii=False).replace("$", ""))
+            notify(msg, "Top War 建筑工具")
 
     def click(self, x, y, wait=1.0):
         self.check()
@@ -364,12 +369,12 @@ class Bot:
         self.step_times, t0 = [], time.time()
         # first thing after a start, then hourly; one more step's time past the budget for the closing train_all
         self.run_step("expand", self.expand, seconds=tools.EXPAND_BUDGET + STEP_SECONDS)
-        for name, fn in (("collect", scene.collect), ("tasks", scene.claim_tasks), ("bounty", scene.bounty), ("radar", scene.radar), ("gather", scene.gather), ("hunt", scene.hunt), ("truck", scene.truck), ("adventure", scene.adventure), ("rts", scene.rts_farm),
+        for name, fn in (("collect", scene.collect), ("tasks", scene.claim_tasks), ("bounty", scene.bounty), ("radar", scene.radar), ("gather", scene.gather), ("hunt", scene.hunt), ("truck", scene.truck), ("mine", scene.mine_cave), ("adventure", scene.adventure), ("rts", scene.rts_farm),
                          ("red dots", scene.red_dot_sweep), ("hero recruit", scene.hero_recruit), ("hero upstar", scene.hero_upstar), ("talent", scene.talent),
                          ("alliance", scene.alliance), ("donate", scene.alliance_donate), ("mail", scene.mail),
                          ("bag", scene.use_bag_items),      # after alliance gifts and mail, which fill the bag
                          ("strengthen", scene.strengthen),  # after the bag merged parts
-                         ("merge", lambda b: b.merge_all()), ("hq tech", scene.hq_tech),
+                         ("merge", lambda b: b.merge_all()), ("hq tech", scene.hq_tech), ("hero skills", scene.hero_skills), ("card", scene.card_watch),
                          ("train", lambda b: b.train_all())):
             self.run_step(name, lambda f=fn: f(self), seconds=scene.RTS_SECONDS if fn is scene.rts_farm else STEP_SECONDS)
         slow = ", ".join(f"{n} {t}s" for n, t in self.step_times if t >= 3)

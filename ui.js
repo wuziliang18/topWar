@@ -43,6 +43,8 @@
     const sp = c.getComponent(cc.Sprite);
     return !!(sp && sp.spriteFrame && RED.test(sp.spriteFrame.name)) || c.children.some(f);
   });
+  // some cells draw the dot beside their button (作战指挥所's tech, 好礼连连看's medals): the parent holds it and no other button
+  const redCell = n => red(n) || !!(n.parent && n.parent.getComponentsInChildren(cc.Button).length === 1 && red(n.parent));
   const layerOf = n => {
     let p = n;
     while (p.parent && p.parent.name !== 'UICanvas' && p.parent.name !== 'Canvas') p = p.parent;
@@ -71,7 +73,7 @@
       const s = spot(n);
       if (!s) continue;
       const clip = clipped(n), on = s[0] >= r.left && s[0] <= r.right && s[1] >= r.top && s[1] <= r.bottom && !clip;   // off-screen map buttons too
-      out.push({name: n.name, text: texts(n), layer: boxes.includes(root) ? 'MsgBox' : layerOf(n), path: path(n), red: red(n), on, clip, x: s[0], y: s[1]});
+      out.push({name: n.name, text: texts(n), layer: boxes.includes(root) ? 'MsgBox' : layerOf(n), path: path(n), red: redCell(n), on, clip, x: s[0], y: s[1]});
     }
   }
   // wins: open windows bottom to top, by their content panel's name (BagPanel, RadarTaskPrefab ...)
