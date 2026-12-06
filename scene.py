@@ -775,6 +775,12 @@ def hunt_march(b):
     return not march_refused(b) and went
 
 
+AUTO_HUNT_JS = """(() => {
+  // 自动打野 (a month-card perk): true while a queue of it is hunting
+  try { return !!__require('MonthCardController').default.Instance.isAutoHunting(); } catch (e) { return null; }
+})()"""
+
+
 def hunt(b):
     """黑暗军团 of the commander's level plus 设置's 打怪比我高几级 (the slider stops at the highest level unlocked), the
     nearest one the search finds, while 体力 stays above 设置's 打怪保留体力 and a march queue is free: 搜索 → 敌军 → level → 搜索 → 攻击 (5 体力, never 攻击5次) → 出征 with the strongest units (hunt_march), none while the
@@ -785,6 +791,12 @@ def hunt(b):
     if not b.on("hunt") or time.time() - _hunt_last < HUNT_EVERY or time.time() < _march_full_until:
         return
     _hunt_last = time.time()
+    # the game's own 自动打野 spends the same 体力 on the same monsters: leave it to that while it runs
+    auto = b.p.call("Runtime.evaluate", expression=AUTO_HUNT_JS, returnByValue=True)["result"].get("value")
+    if auto:
+        return log("hunt: 自动打野 is running, skipped")
+    if auto is None:
+        log("hunt: 自动打野 state unreadable, hunting anyway")
     keep = tools.setting(b, "hunt_keep")
     to_world(b)
     sent = 0
