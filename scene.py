@@ -134,8 +134,11 @@ def join_rally(b, on):
     if not j or _radar_waiting or time.time() < max(_rally_try_until, _march_full_until):
         return False
     _rally_try_until = time.time() + 60
+    bubble = tips(b)
     after = press(b, j, wait=1.5)
     if "NBattleMain" in after:
+        # sample for the march-time check: the bubble's and the lineup panel's text, till its format is known
+        log(f"rally: sample bubble={bubble[-120:]!r} panel={tips(b)[:300]!r}")
         log(f"rally: joined from the bubble, sent {send_march(b)}")
     else:
         log(f"rally: 加入 opened {after}: {tips(b)[-80:]}")
@@ -2267,7 +2270,7 @@ def map_order_watch(b):
     if not c:
         return
     press(b, c, wait=1.5)
-    m = re.search(r"地图指令 (.+?\d{4}年\d+月\d+日 [\d:]+)", tips(b))
+    m = re.search(r"地图指令 (?:\d+:\d+:\d+ )?(.+?\d{4}年\d+月\d+日 [\d:]+)", tips(b))     # a timed mark leads with its countdown
     if not m:
         return
     try:
@@ -2502,3 +2505,68 @@ TIPS_JS = r"""(() => {
 def tips(b):
     """Text of the toasts on screen and of the top window."""
     return b.p.call("Runtime.evaluate", expression=TIPS_JS, returnByValue=True)["result"].get("value") or ""
+
+
+DROID = (408, 406)          # 联盟机甲 of Avvengers: X, Y on the world map (联盟公告)
+DROID_JS = """(() => {
+  // seconds since the game's daily reset (the droid comes 10 min after it, every third day, for 30 min)
+  let D = null; for (const n of ['GameData', 'DataCenter', 'DATA']) { try { const x = __require(n); if (x.DATA) { D = x.DATA; break; } } catch (e) {} }
+  return D ? D.getLocalTime() - D.UserData._systemZeroTime : null;
+})()"""
+_droid_last = 0.0
+_droid_logged = set()
+
+
+def goto_tile(b, x, y):
+    """Centre the world map on X:x Y:y through the coordinate box under the minimap. True when it shows there."""
+    to_world(b)
+    s = next((i for i in read(b)["buttons"] if i["name"] == "sousuo" and i["on"]), None)
+    if not s:
+        return False
+    b.click(s["x"], s["y"], wait=1.5)
+    js = """(() => { const es = cc.find('UICanvas').getComponentsInChildren(cc.EditBox).filter(e => e.node.activeInHierarchy);
+      for (const [n, v] of [['xEditBox', '%d'], ['yEditBox', '%d']]) { const e = es.find(e => e.node.name === n); if (!e) return false;
+        e.string = v; cc.Component.EventHandler.emitEvents(e.editingDidEnded, e); } return true; })()""" % (x, y)
+    go = find(b, "win", text="前往")
+    if not go or not b.p.call("Runtime.evaluate", expression=js, returnByValue=True)["result"].get("value"):
+        close_popups(b)
+        return False
+    b.click(go["x"], go["y"], wait=3.0)
+    return any(i["name"] == "sousuo" and i["text"].endswith(f"X:{x} Y:{y}") for i in read(b)["buttons"])
+
+
+def droid(b):
+    """联盟机甲: from 10 to 40 minutes after the daily reset, tap it at DROID and start a rally on it (集结, 一键上阵, 出征);
+    attacks cost no 体力. Members' rallies on it come as the usual 加入 bubble (join_rally). Up to an hour after,
+    the crate it leaves is tapped and logged (no claim yet). Every new screen is logged once as a sample: the droid's windows have
+    not been seen yet, so anything unexpected is closed, not pressed."""
+    global _droid_last
+    t = b.p.call("Runtime.evaluate", expression=DROID_JS, returnByValue=True)["result"].get("value")
+    if t is None or not 540 <= t <= 4200 or time.time() - _droid_last < 180:
+        return
+    _droid_last = time.time()
+    if not goto_tile(b, *DROID) or march_full(b) is True:     # the queue label reads on the world map only
+        close_popups(b)
+        return
+    b.click(800, 410, wait=1.5)
+    def sample(tag):
+        s = read(b)
+        key = (tag, tuple(s["wins"]), tuple(sorted(i["text"] for i in s["buttons"] if i["on"] and i["text"])))
+        if key not in _droid_logged:
+            _droid_logged.add(key)
+            log(f"droid: sample {tag} wins={s['wins']} tips={tips(b)[:200]!r} "
+                f"buttons={[(i['name'], i['text'][:12]) for i in s['buttons'] if i['on'] and i['text']][:25]}")
+        return s
+    s = sample("tap")
+    rally = next((i for i in s["buttons"] if i["on"] and i["text"].strip() in ("集结", "发起集结")), None)
+    if rally and safe(rally) and t <= 2400:
+        after = press(b, rally, wait=1.5)
+        sample("rally")
+        if "NBattleMain" not in after:     # a rally-time choice first: its first option is the shortest wait
+            opt = next((i for i in buttons(b, "win") if re.search(r"\d+\s*分钟", i["text"])), None)
+            ok = opt and safe(opt) and press(b, opt, wait=1.5)
+            if ok:
+                sample("rally time")
+        if "NBattleMain" in wins(b):
+            log(f"droid: rally sent {send_march(b)}")
+    close_popups(b)

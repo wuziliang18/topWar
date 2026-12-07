@@ -271,6 +271,16 @@ class Bot:
         self._resume_seen = resume
         return bool(paused)
 
+    def rest_rally(self):
+        """Between rounds: a 战锤 rally bubble on the home island is joined at once (a rally lasts a few minutes, the
+        rest ten). Only reads the screen otherwise; on the world map or with a window open it is left to the round."""
+        import scene
+        s = scene.read(self)
+        if scene.on_home_island(s) and scene.join_rally(self, [i for i in s["buttons"] if i["on"]]):
+            scene.close_popups(self)
+        if scene.on_home_island(s):
+            scene.droid(self)           # only in its half hour after the daily reset
+
     def check(self):
         paused = self.browser_paused()
         if getattr(self, "in_job", False):
@@ -369,7 +379,7 @@ class Bot:
         self.step_times, t0 = [], time.time()
         # first thing after a start, then hourly; one more step's time past the budget for the closing train_all
         self.run_step("expand", self.expand, seconds=tools.EXPAND_BUDGET + STEP_SECONDS)
-        for name, fn in (("collect", scene.collect), ("tasks", scene.claim_tasks), ("bounty", scene.bounty), ("rally", scene.auto_rally), ("radar", scene.radar), ("gather", scene.gather), ("hunt", scene.hunt), ("truck", scene.truck), ("mine", scene.mine_cave), ("adventure", scene.adventure), ("rts", scene.rts_farm),
+        for name, fn in (("collect", scene.collect), ("tasks", scene.claim_tasks), ("bounty", scene.bounty), ("rally", scene.auto_rally), ("droid", scene.droid), ("radar", scene.radar), ("gather", scene.gather), ("hunt", scene.hunt), ("truck", scene.truck), ("mine", scene.mine_cave), ("adventure", scene.adventure), ("rts", scene.rts_farm),
                          ("red dots", scene.red_dot_sweep), ("hero recruit", scene.hero_recruit), ("hero upstar", scene.hero_upstar), ("talent", scene.talent),
                          ("alliance", scene.alliance), ("donate", scene.alliance_donate), ("build donate", scene.alliance_build_donate), ("mail", scene.mail),
                          ("bag", scene.use_bag_items),      # after alliance gifts and mail, which fill the bag
@@ -449,9 +459,13 @@ if __name__ == "__main__":
             time.sleep(3)
             try:
                 bot = bot or Bot()      # after an error: reconnect here, so page jobs do not wait out the rest
-                bot.browser_paused()
+                paused = bot.browser_paused() or os.path.exists(PAUSE)
                 bot.show_next(rest_until)
                 if bot.job or bot.full_now:
                     break
+                if not paused:
+                    bot.rest_rally()
+            except Paused:
+                pass
             except Exception:
                 bot = None
