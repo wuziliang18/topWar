@@ -114,6 +114,15 @@ def unlock_claim(wins, win, close):
     return [i for i in win if i["text"].strip() == "领取士兵" and safe(i)] or close
 
 
+FULL_CLOSE_JS = """(() => {
+  // the close button at this path (ui.js's shortened path) is wider than the screen: a backdrop that closes on a tap
+  const p = %s, b = cc.find('UICanvas').getComponentsInChildren(cc.Button).find(b => {
+    let n = b.node, s = n.name; while (n.parent && n.parent.name !== 'UICanvas') { n = n.parent; s = n.name + '/' + s; }
+    return ('UICanvas/' + s).endsWith(p) && b.node.activeInHierarchy; });
+  return !!b && b.node.getBoundingBoxToWorld().width > cc.winSize.width;
+})()"""
+
+
 def close_popups(b):
     """Close windows from the top one down until the home island shows; True when it does."""
     for _ in range(10):
@@ -172,6 +181,9 @@ def close_popups(b):
         if not pick and s["wins"]:     # a close drawn as a plain node with a touch handler, no cc.Button (军级 VipMainPanel)
             pick = b.p.call("Runtime.evaluate", expression=CLOSE_NODE_JS % (json.dumps(s["wins"][-1]),
                             json.dumps(CLOSE_NAME.pattern)), returnByValue=True)["result"].get("value")
+        if pick and pick["name"] in ("btnClose", "close") and b.p.call("Runtime.evaluate", expression=FULL_CLOSE_JS
+                                                                       % json.dumps(pick["path"]), returnByValue=True)["result"].get("value"):
+            pick = dict(pick, y=pick["y"] - 286)     # a screen-wide close (雷达 救援任务's card): its middle is the card itself
         if pick:
             log(f"close popup {s['wins'][-1:]} via {pick['name']}")
             before = s["wins"]
@@ -854,6 +866,8 @@ def hunt(b):
     global _hunt_last
     if time.time() - _hunt_last < HUNT_EVERY or time.time() < _march_full_until:
         return
+    if _radar_waiting:      # a radar 攻击 task gets the next free queue first, as in gather
+        return log("hunt: a radar task waits for a march queue, not sending")
     # the game's own 自动打野 spends the same 体力 on the same monsters: while its time lasts the 体力 is its own,
     # and once 体力 is back a stopped queue is sent out again (the player set it up, whatever 设置 says)
     auto = b.p.call("Runtime.evaluate", expression=AUTO_HUNT_JS, returnByValue=True)["result"].get("value")
