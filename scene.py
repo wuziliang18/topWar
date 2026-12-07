@@ -123,26 +123,56 @@ FULL_CLOSE_JS = """(() => {
 })()"""
 
 
+_rally_try_until = 0.0
+
+
+def join_rally(b, on):
+    """The 「xx已发起对战锤-4000集结！ 加入」 bubble by the alliance icon: 加入 → 一键上阵 → 出征. Left alone while a radar
+    task waits for a queue or every queue is out; a failed try waits a minute. True when it pressed 加入."""
+    global _rally_try_until
+    j = next((i for i in on if "prefabAssemblyMailTips" in i["path"] and i["text"].strip() == "加入"), None)
+    if not j or _radar_waiting or time.time() < max(_rally_try_until, _march_full_until):
+        return False
+    _rally_try_until = time.time() + 60
+    after = press(b, j, wait=1.5)
+    if "NBattleMain" in after:
+        log(f"rally: joined from the bubble, sent {send_march(b)}")
+    else:
+        log(f"rally: 加入 opened {after}: {tips(b)[-80:]}")
+    return True
+
+
 def close_popups(b):
-    """Close windows from the top one down until the home island shows; True when it does."""
+    """Close windows from the top one down until the home island shows; True when it does. On the home island it
+    also taps the alliance handshake bubble and joins a 战锤 rally from its bubble (join_rally)."""
+    home_failed = set()
     for _ in range(10):
         if scene_name(b) == "RTSGame3D":      # a 精英挑战 run left half way (a restart): finish it
             log("close popups: finishing a 精英挑战 run")
             rts_run(b)
         s = read(b)
-        if on_home_island(s):
-            return True
         on = [i for i in s["buttons"] if i["on"]]
+        if on_home_island(s):
+            # the handshake bubble by the alliance icon: members ask for help; one tap helps them all
+            h = next((i for i in on if i["name"] == "fastAllianceHelpBtn"), None)
+            if h:
+                b.click(h["x"], h["y"], wait=0.3)
+                log("alliance: helped from the handshake bubble")
+            if join_rally(b, on):
+                continue
+            return True
         # on the world map 主城 goes home whatever small popups (a city's info card) are open over it. Not over
         # NBattleMain: 主城 does nothing there and the lineup below has to come off first
         if s["world"] and not any(w for w in s["wins"] if w.startswith(("prefabWorldUIRadar", "UIFrameDialog", "prefabMonsterSearchNew", "openBuildingViewPrefab", "TruckMainPanel", "NBattleMain", "AutoHuntSettingPanel"))):
             home = next((i for i in on if i["name"] == "btn_Home"), None)
-            if home:
+            if home and tuple(s["wins"]) not in home_failed:
                 b.click(home["x"], home["y"], wait=0.5)
                 for _ in range(16):
                     if not read(b)["world"]:
                         break
                     time.sleep(0.25)
+                else:       # a full-screen window (联盟领地) covers 主城: close that one below
+                    home_failed.add(tuple(s["wins"]))
                 continue
         if s["wins"] and s["wins"][-1] == "BuildingListPanel":   # the build bar has no close: a tap on open ground
             import tools
@@ -169,6 +199,10 @@ def close_popups(b):
         if s["wins"][-1:] == ["NBattleMain"]:           # its back arrow, top left; BLOCK does not close it
             close = [i for i in win if i["path"].endswith("NBattleMain/ui/BattlePanel/Top/button")] or close
         close = unlock_claim(s["wins"], win, close)
+        if s["wins"][-1:] == ["rewardOutPanel"] and close_reward(b):
+            log("close popup ['rewardOutPanel'] via 点击继续")
+            wait_change(b, s["wins"], 1.5)
+            continue
         if s["wins"][-1:] == ["MineCaveHomePanel"]:     # its BLOCK tap lands on a mine slot and opens it: back out
             close = [i for i in win if i["path"].endswith("MineCaveHomePanel/title/backBtn")] or close
         block = [i for i in win if i["name"] in ("BLOCK", "bgMask", "mask")]
@@ -181,8 +215,9 @@ def close_popups(b):
         if not pick and s["wins"]:     # a close drawn as a plain node with a touch handler, no cc.Button (军级 VipMainPanel)
             pick = b.p.call("Runtime.evaluate", expression=CLOSE_NODE_JS % (json.dumps(s["wins"][-1]),
                             json.dumps(CLOSE_NAME.pattern)), returnByValue=True)["result"].get("value")
-        if pick and pick["name"] in ("btnClose", "close") and b.p.call("Runtime.evaluate", expression=FULL_CLOSE_JS
-                                                                       % json.dumps(pick["path"]), returnByValue=True)["result"].get("value"):
+        # a CLOSE_NODE_JS pick has no path: it is no cc.Button, the only kind FULL_CLOSE_JS looks among
+        if pick and "path" in pick and pick["name"] in ("btnClose", "close") and b.p.call(
+                "Runtime.evaluate", expression=FULL_CLOSE_JS % json.dumps(pick["path"]), returnByValue=True)["result"].get("value"):
             pick = dict(pick, y=pick["y"] - 286)     # a screen-wide close (雷达 救援任务's card): its middle is the card itself
         if pick:
             log(f"close popup {s['wins'][-1:]} via {pick['name']}")
@@ -261,6 +296,10 @@ def claim_tasks(b):
         close_popups(b)
 
 
+# a red 前往 is a task left to do (每日军情's 卡车争夺 row), not a tab: it leaves for the world map or a march screen
+GO_TEXT = re.compile(r"^前往(查看)?$")
+
+
 def claimable(i):
     t = i["text"].strip()
     return safe(i) and (t in CLAIM or re.fullmatch(r"免费(\S{0,4})", t) or i["path"].endswith(CLAIM_PATH)
@@ -335,10 +374,11 @@ def panel_claim(b, max_steps=40):
                 claimed += 1
             close_popups_until(b, s["wins"][-1])
             continue
-        tabs = [i for i in win if i["red"] and safe(i) and (i["path"], i["x"], i["y"]) not in visited]
+        tabs = [i for i in win if i["red"] and safe(i) and not GO_TEXT.match(i["text"].strip())
+                and (i["path"], i["x"], i["y"]) not in visited]
         if not tabs:
             hidden = [i for i in s["buttons"] if i.get("clip") and i["red"] and where(i) == "win" and safe(i)
-                      and i["path"] not in scrolled]
+                      and not GO_TEXT.match(i["text"].strip()) and i["path"] not in scrolled]
             if not hidden or not scroll_into_view(b, hidden[0], win):
                 break
             scrolled.add(hidden[0]["path"])
@@ -527,8 +567,8 @@ GOLD_DONATE_JS = """(() => {
 
 
 def alliance_donate(b):
-    """联盟科技 捐献 with gold, 10 a time (a 悬赏任务 and alliance points). The first tech, 联盟规模, takes it; the
-    other 捐献 button costs diamonds and is never pressed."""
+    """联盟科技 捐献 with gold, 10 a time (a 悬赏任务 and alliance points). The tech with the 荐 badge takes it, else
+    联盟规模 at the root; the other 捐献 button costs diamonds and is never pressed."""
     global _donate_last
     if time.time() - _donate_last < DONATE_EVERY:
         return
@@ -539,7 +579,7 @@ def alliance_donate(b):
     tech = next((i for i in buttons(b, "win") if i["text"].startswith("联盟科技")), None)
     if not tech or "AllianceSciencePanel" not in press(b, tech, wait=1.5):
         return close_popups(b)
-    b.click(800, 255, wait=1.2)         # 联盟规模, the root of the 发展 tree
+    b.click(*(tuijian(b, "AllianceScienceItem") or (800, 255)), wait=1.2)   # the 荐 tech, else 联盟规模 at the root
     v = b.p.call("Runtime.evaluate", expression=GOLD_DONATE_JS, returnByValue=True)["result"].get("value")
     n = 0
     if v and "AllianceSciencePopup" in wins(b):
@@ -549,6 +589,138 @@ def alliance_donate(b):
             if "后可捐献" in tips(b):
                 break
     log(f"alliance donate: {n} presses")
+    close_popups(b)
+
+
+RALLY_EVERY = 1800
+_rally_last = 0.0
+_auto_join_until = 0.0      # when 自动加入 runs out, read off its 剩余时间: gather keeps a queue free for rallies till then
+
+
+def auto_rally(b):
+    """集结 → 自动加入, the game's own auto-join (free, 8 h a time; 战锤 and 难民营 give 队员奖励): switched on again with
+    开启 once its 剩余时间 reads 未开启. The ticked types are kept as the player left them."""
+    global _rally_last, _auto_join_until
+    if time.time() - _rally_last < RALLY_EVERY:
+        return
+    _rally_last = time.time()
+    a = find(b, "hud", name="btnAlliance")
+    if not a or "AllianceMainPanelNew" not in press(b, a, wait=1.5):
+        return close_popups(b)
+    war = next((i for i in buttons(b, "win") if i["text"].endswith("战争")), None)
+    if not war or "AllianceAssemlbyPop" not in press(b, war, wait=1.5):
+        return close_popups(b)
+    j = find(b, "win", name="Btn_join")
+    if not j or "AutoAssemlbyPanel" not in press(b, j, wait=1.5):
+        return close_popups(b)
+    if "剩余时间： 未开启" in tips(b):
+        press(b, find(b, "win", name="btnSave"), wait=1.5)
+        left = re.search(r"剩余时间： (\S+)", tips(b))
+        log(f"rally: 自动加入 switched on, {left.group(1) if left else '?'} left")
+    left = re.search(r"剩余时间： (\d+):(\d+):(\d+)", tips(b))
+    _auto_join_until = time.time() + (int(left[1]) * 3600 + int(left[2]) * 60 + int(left[3]) if left else 0)
+    x = find(b, "win", name="close", path="AutoAssemlbyPanel/close")
+    if x:       # its 关闭 (btnClose) switches 自动加入 off: close_popups would press that one
+        press(b, x, wait=1.0)
+    close_popups(b)
+
+
+BUILD_DONATE_EVERY = 3600      # 遗迹 捐献 cools down for about an hour after a few presses
+_build_donate_last = 0.0
+
+
+SPOT_JS = """((suffix) => {
+  // screen spot of the active node whose path ends with suffix, as ui.js works it out: for buttons ui.js leaves out
+  // (遗迹's gold 捐献 answers a long press, its Button component is off)
+  const r = cc.game.canvas.getBoundingClientRect(), d = cc.view.getDesignResolutionSize();
+  const path = n => { const p = []; for (let x = n; x && x.parent; x = x.parent) p.unshift(x.name); return p.join('/'); };
+  const walk = n => { if (!n.activeInHierarchy) return null; if (path(n).endsWith(suffix)) return n;
+                      for (const c of n.children) { const f = walk(c); if (f) return f; } return null; };
+  const n = walk(cc.find('UICanvas'));
+  if (!n) return null;
+  const cam = cc.Camera.findCamera(n), cw = cam.node.convertToWorldSpaceAR(cc.v2(0, 0)), w = n.convertToWorldSpaceAR(cc.v2(0, 0));
+  const k = cam.zoomRatio * r.height / d.height;
+  return [Math.round(r.left + r.width / 2 + (w.x - cw.x) * k), Math.round(r.top + r.height / 2 - (w.y - cw.y) * k)];
+})(%s)"""
+
+
+TUIJIAN_JS = """((cell, child) => {
+  // the cell carrying the 荐 badge (img_tuijian) in a list of cell nodes: the screen spot of its child, or of the cell
+  const r = cc.game.canvas.getBoundingClientRect(), d = cc.view.getDesignResolutionSize();
+  const t = cc.find('UICanvas').getComponentsInChildren(cc.Sprite).map(s => s.node)
+    .find(n => n.name === 'img_tuijian' && n.activeInHierarchy && n.parent.name === cell);
+  if (!t) return null;
+  const n = (child && t.parent.getChildByName(child)) || t.parent;
+  const cam = cc.Camera.findCamera(n), cw = cam.node.convertToWorldSpaceAR(cc.v2(0, 0));
+  const w = n.convertToWorldSpaceAR(cc.v2((0.5 - n.anchorX) * n.width, (0.5 - n.anchorY) * n.height));
+  const k = cam.zoomRatio * r.height / d.height;
+  return [Math.round(r.left + r.width / 2 + (w.x - cw.x) * k), Math.round(r.top + r.height / 2 - (w.y - cw.y) * k)];
+})(%s, %s)"""
+
+
+def tuijian(b, cell, child=None):
+    return b.p.call("Runtime.evaluate", expression=TUIJIAN_JS % (json.dumps(cell), json.dumps(child)),
+                    returnByValue=True)["result"].get("value")
+
+
+def _donate_left(b):
+    m = re.search(r"剩余次数：(\d+)", tips(b))
+    return int(m.group(1)) if m else 0
+
+
+def _donate_gold(b, path):
+    """Press the gold 捐献 at path till 剩余次数 is 0 or stops falling. Its neighbour pays 钻石 (goldBtn in 联盟堡垒,
+    btnDiamond in 遗迹, both 「捐献 3」) and is never pressed."""
+    n, left = 0, _donate_left(b)
+    for _ in range(10):
+        g = b.p.call("Runtime.evaluate", expression=SPOT_JS % json.dumps(path), returnByValue=True)["result"].get("value")
+        if not left or not g:
+            break
+        b.click(*g, wait=0.6)
+        now = _donate_left(b)
+        if now >= left:
+            break
+        n, left = n + 1, now
+    return n
+
+
+def alliance_build_donate(b):
+    """Gold 捐献 to the alliance's 联盟堡垒 (联盟领地) and 遗迹 (联盟科技 → 遗迹): alliance points and 联盟币, paid in
+    gold the base has plenty of. Each panel is opened once; each row's dialog closes back to it."""
+    global _build_donate_last
+    if time.time() - _build_donate_last < BUILD_DONATE_EVERY:
+        return
+    _build_donate_last = time.time()
+    done = {}
+    for card, tab, row, panel, gold in (
+            ("联盟领地", None, "NodeHave/btnDonate", "AllianceBuildingPanel", "New Node/coinBtn"),
+            ("联盟科技", "遗迹", "AllianceFortressCellItem/Btn", "WorldSiteUpgradePopup", "btnGold/buyButton")):
+        close_popups(b)
+        a = find(b, "hud", name="btnAlliance")
+        if not a or "AllianceMainPanelNew" not in press(b, a, wait=1.2):
+            break
+        c = next((i for i in buttons(b, "win") if i["text"].startswith(card)), None)
+        if not c:
+            continue
+        base = press(b, c, wait=1.5)[-1]
+        if tab:
+            t = find(b, "win", name="toggle3", text=tab)
+            if not t:
+                continue
+            press(b, t, wait=1.5)
+        top = tuijian(b, "AllianceFortressCellItem", "Btn") if tab else None   # the 荐 遗迹 first: they share a cooldown
+        for k in range(8):
+            rows = [i for i in buttons(b, "win") if i["path"].endswith(row) and i["text"].strip() == "捐献"]
+            if top:
+                rows.sort(key=lambda i: abs(i["y"] - top[1]) > 5)
+            if k >= len(rows):
+                break
+            press(b, rows[k], wait=1.5)
+            if not any(panel in i["path"] for i in buttons(b, "win")):
+                break
+            done[f"{card}{k + 1}"] = _donate_gold(b, gold)
+            close_popups_until(b, base)
+    log(f"alliance build donate: {done}")
     close_popups(b)
 
 
@@ -680,7 +852,8 @@ def gather(b):
     to_world(b)
     for _ in range(want):
         out = march_out(b)
-        if out is None or out[0] >= min(want, out[1]):
+        free = 1 if time.time() < _auto_join_until else 0      # a queue left for 自动加入's rallies (战锤)
+        if out is None or out[0] >= min(want, out[1] - free):
             break
         x, y, kind = GATHER_TYPES[turn % len(GATHER_TYPES)]
         if not gather_one(b, x, y, kind):
@@ -849,6 +1022,13 @@ def auto_hunt_restart(b, energy):
         close_popups(b)
         return log(f"hunt: 自动打野 has no 一键出征 ({energy} 体力)")
     press(b, starts[0], wait=2.0)   # one queue is set up; the others are left to the player
+    if "NBattleMain" in wins(b):
+        # 「当前有英雄或士兵不在基地内」: units of the saved queue were merged away; refill it and start from there
+        q, f = find(b, "win", name="quickArmyNode"), find(b, "win", name="button", text="战斗")
+        if q and f:
+            press(b, q, wait=1.0)
+            press(b, f, wait=2.0)
+            log("hunt: 自动打野 queue refilled with 一键上阵")
     if march_refused(b):
         log(f"hunt: 自动打野 not sent, no free march queue ({energy} 体力)")
     else:
@@ -1255,6 +1435,31 @@ def hero_recruit(b):
     close_popups(b)
 
 
+LABEL_SPOT_JS = """((text) => {
+  const r = cc.game.canvas.getBoundingClientRect(), d = cc.view.getDesignResolutionSize();
+  const l = cc.find('UICanvas').getComponentsInChildren(cc.Label).find(l => l.node.activeInHierarchy && l.string === text);
+  if (!l) return null;
+  const n = l.node, cam = cc.Camera.findCamera(n), cw = cam.node.convertToWorldSpaceAR(cc.v2(0, 0));
+  const w = n.convertToWorldSpaceAR(cc.v2((0.5 - n.anchorX) * n.width, (0.5 - n.anchorY) * n.height));
+  const k = cam.zoomRatio * r.height / d.height;
+  return [Math.round(r.left + r.width / 2 + (w.x - cw.x) * k), Math.round(r.top + r.height / 2 - (w.y - cw.y) * k)];
+})(%s)"""
+
+
+def close_reward(b):
+    """恭喜获得 (rewardOutPanel): tap its 点击继续 at the bottom once it shows. Its closeNode covers the screen and a tap
+    in the middle lands on the item icons, which only show their detail."""
+    end = time.time() + 5
+    while time.time() < end:
+        spot = b.p.call("Runtime.evaluate", expression=LABEL_SPOT_JS % json.dumps("点击继续"),
+                        returnByValue=True)["result"].get("value")
+        if spot:
+            b.click(*spot, wait=0.2)
+            return True
+        time.sleep(0.25)
+    return False
+
+
 def close_popups_until(b, name):
     """Close windows from the top until the one named name is the top window again."""
     for _ in range(4):
@@ -1262,11 +1467,17 @@ def close_popups_until(b, name):
         if not w or w[-1] == name:
             return
         win = buttons(b, "win")
-        close = unlock_claim(w, win, [i for i in win if CLOSE_NAME.match(i["name"]) or i["name"] == "BLOCK"])
+        # a named close first: BLOCK may be the backdrop of a window below (rewardOutPanel over BagPanel sat there for
+        # four tries until close_popups pressed its closeNode)
+        close = unlock_claim(w, win, [i for i in win if CLOSE_NAME.match(i["name"])]
+                             or [i for i in win if i["name"] == "BLOCK"])
         if w[-1] == "MsgBox":
             close = [i for i in win if i["layer"] == "MsgBox" and i["text"] == "取消"]
         if not close:
             return
+        if w[-1] == "rewardOutPanel" and close_reward(b):
+            wait_change(b, w, 1.5)
+            continue
         b.click(close[-1]["x"], close[-1]["y"], wait=0.2)
         wait_change(b, w, 1.5)
 
@@ -1275,9 +1486,13 @@ def close_popups_until(b, name):
 # (加油站, 空投支援 put a building or troops on the base), move the city or need a target
 BAG_OPEN = re.compile(r"(箱|招募券|抽卡券)$|抽奖|^(钻石|粮食|石油)\d+K?$|^雷达任务$")
 # 科技道具自选箱 asks which of four chests: the unit whose 作战指挥所 tech (单位等级) is lowest, as hq_tech last read
-# it. Ties go to the first; with no reading yet (just restarted) the box waits for hq_tech
+# it. Ties go to the first; with no reading yet (no unit_tech.json) the box waits for hq_tech
 BAG_PICK = {"320000": "陆军科技宝箱", "321000": "海军科技宝箱", "322000": "空军科技宝箱"}
-unit_tech = {}          # tech id -> level, from the 作战指挥所 panel
+UNIT_TECH_FILE = os.path.join(D, "unit_tech.json")     # kept over restarts: the bag step runs before hq_tech
+try:
+    unit_tech = json.load(open(UNIT_TECH_FILE))         # tech id -> level, from the 作战指挥所 panel
+except (OSError, ValueError):
+    unit_tech = {}
 PICK_JS = """(() => { const p = cc.find('UICanvas').getComponentInChildren('ItemSelectRewardPanel');
   const l = p && p.node.getComponentsInChildren(cc.Label).find(l => l.string === '%s' && l.node.activeInHierarchy);
   for (let n = l && l.node; n && n.parent; n = n.parent) if (n.parent.name === 'content') return n.name;
@@ -1388,6 +1603,15 @@ def bag_selected(b):
     return b.p.call("Runtime.evaluate", expression=BAG_NAME_JS, returnByValue=True)["result"].get("value") or ""
 
 
+BAG_AMOUNT_JS = """(() => { const e = cc.find('UICanvas').getComponentsInChildren(cc.EditBox)
+  .find(x => x.node.activeInHierarchy && x.node.name === 'xEditBox'); return e ? parseInt(e.string) || 0 : 0; })()"""
+
+
+def bag_amount(b):
+    """The amount the bag's slider is set to (its xEditBox)."""
+    return b.p.call("Runtime.evaluate", expression=BAG_AMOUNT_JS, returnByValue=True)["result"].get("value") or 0
+
+
 def use_bag_items(b):
     """Backpack, 特殊 tab: open every chest (BAG_OPEN), the slider dragged to the full stack, one use per stack."""
     global _bag_last
@@ -1439,9 +1663,12 @@ def use_bag_items(b):
         if not use or use["text"].strip() != "使用" or not safe(use):
             done.add(found)
             continue
-        if h and add:
+        for _ in range(4):      # the detail redraws after the tap and puts the slider back to 1: drag till it holds
+            if not (h and add) or bag_amount(b) >= count:
+                break
             tools.drag(b, (h["x"], h["y"]), (add["x"] - 15, h["y"]))
             time.sleep(0.5)
+            h = find(b, "win", name="Handle")
         if "HeroRecruitPopupNew" in press(b, use, wait=0.5):     # 招募券 open the recruit page instead
             opened.append(f"{found} x{recruit_with_tickets(b, count)}")
             done.add(found)
@@ -1585,6 +1812,11 @@ def swap_parts(b, troop):
             continue
         pick = b.p.call("Runtime.evaluate", expression=PART_PICK_JS, returnByValue=True)["result"].get("value")
         part = pick and next((i for i in buttons(b, "win") if i["path"].endswith(f"content/{pick}/unlockNode")), None)
+        if pick and not part:       # 升级 is only for a slot with no 推荐 part in stock
+            log(f"strengthen: {troop}{k} 推荐 part {pick} not on screen, skipped")
+            tried.add(k)
+            close_popups_until(b, "ArmyEquipAndScienceMainPanel")
+            continue
         if part:
             b.click(part["x"], part["y"], wait=0.8)
         go = find(b, "win", name="replaceBtn", text="更换") if part else find(b, "win", name="upgradeBtn", text="升级")
@@ -1657,6 +1889,7 @@ def hq_tech(b):
         close_popups_until(b, "HeadquartersPanelOld")
     lv = b.p.call("Runtime.evaluate", expression=HQ_LEVEL_JS, returnByValue=True)["result"].get("value") or {}
     unit_tech.update({k: v for k, v in lv.items() if k in BAG_PICK})
+    json.dump(unit_tech, open(UNIT_TECH_FILE, "w"))
     log(f"hq tech: researched {done}, unit tech {unit_tech}")
     close_popups(b)
 
@@ -1709,6 +1942,12 @@ def mine_cave(b):
         press(b, got, wait=1.5)
         close_popups_until(b, "MineCaveHomePanel")
         claimed += 1
+    helps = 0       # the green arrow over a dig of ours: asks the alliance to speed it up (free, 10 helps a dig)
+    for i in [i for i in buttons(b, "win") if i["path"].endswith("mineNode/btnMyHelp") and i["on"]]:
+        press(b, i, wait=1.0)
+        helps += 1
+    if helps:
+        log(f"mine: asked the alliance for help on {helps} digs")
     v, skipped = None, set()
     for _ in range(5):
         v = b.p.call("Runtime.evaluate", expression=MINE_JS, returnByValue=True)["result"].get("value")
@@ -1982,11 +2221,90 @@ def store_one_click(b):
     return 1
 
 
-def alliance(b):
-    """联盟帮助 帮助全部 and 联盟礼物 一键领取. The alliance shop is never opened."""
+ALLIANCE_EVERY = 900
+_alliance_last = 0.0
+HELP_BADGE_JS = """(() => { const n = cc.find('UICanvas').getComponentsInChildren(cc.Sprite)
+  .find(s => s.node.name === 'helpRewardTips'); return !!(n && n.node.activeInHierarchy); })()"""
+
+
+def alliance_achievements(b):
+    """联盟 → 成就 (below the fold of the card grid): 领取 on every reached achievement. The number of claims."""
+    close_popups(b)
     a = find(b, "hud", name="btnAlliance")
-    if a and not a["red"]:
+    if not a or "AllianceMainPanelNew" not in press(b, a, wait=1.2):
+        return 0
+    c = next((i for i in read(b)["buttons"] if i["text"].endswith("成就") and i["name"].isdigit()), None)
+    if c and not c["on"]:
+        scroll_into_view(b, c, buttons(b, "win"))
+        c = next((i for i in buttons(b, "win") if i["text"].endswith("成就")), None)
+    if not c or "AllianceAchevementPrefab" not in press(b, c, wait=1.5):
+        return 0
+    n = 0
+    for _ in range(30):
+        g = next((i for i in read(b)["buttons"] if i["name"] == "getBtn" and i["text"].strip() == "领取"), None)
+        if not g or not g["on"] and not scroll_into_view(b, g, buttons(b, "win")):
+            break
+        if not g["on"]:     # dragged into view: read its new spot
+            continue
+        press(b, g, wait=1.0)
+        close_popups_until(b, "AllianceAchevementPrefab")
+        n += 1
+    return n
+
+
+MAP_ORDER_FILE = os.path.join(D, "map_order.json")
+
+
+def map_order_watch(b):
+    """联盟 → 地图指令: the leader's latest map mark (「we will move our base here」 and its time). A new one is logged
+    as 「alliance: NEW MAP ORDER」 for the player to look at: a move of the alliance's base means a 迁城 to follow,
+    which is left to the player."""
+    close_popups(b)
+    a = find(b, "hud", name="btnAlliance")
+    if not a or "AllianceMainPanelNew" not in press(b, a, wait=1.2):
         return
+    c = next((i for i in buttons(b, "win") if i["text"].startswith("地图指令")), None)
+    if not c:
+        return
+    press(b, c, wait=1.5)
+    m = re.search(r"地图指令 (.+?\d{4}年\d+月\d+日 [\d:]+)", tips(b))
+    if not m:
+        return
+    try:
+        last = json.load(open(MAP_ORDER_FILE)).get("order")
+    except (OSError, ValueError, AttributeError):
+        last = None
+    if m.group(1) != last:
+        json.dump({"order": m.group(1)}, open(MAP_ORDER_FILE, "w"), ensure_ascii=False)
+        if last is not None:
+            log(f"alliance: NEW MAP ORDER: {m.group(1)}")
+
+
+def ask_help(b):
+    """联盟帮助's 请求帮助 (one request open at a time, 10 a day): pick 核心建筑设计图 and send. The choice shows only as
+    the question 「您要请求盟友支援14个核心建筑设计图么?」 once an item is tapped."""
+    r = find(b, "win", name="btnAskHelp")
+    if not r or "AllianceHelpSelectPanel_New" not in press(b, r, wait=1.5):
+        return False
+    for i in [i for i in buttons(b, "win") if i["name"] == "PropItem"]:
+        b.click(i["x"], i["y"], wait=0.6)
+        if "核心建筑设计图么" in tips(b):
+            d = find(b, "win", name="dazaoBtn")
+            return bool(d) and "AllianceHelpSelectPanel_New" not in press(b, d, wait=1.5)
+    close_popups_until(b, "AllianceHelpPanel_New2")
+    return False
+
+
+def alliance(b):
+    """联盟帮助 帮助全部, 领取奖励 of a filled request and a new 请求帮助, and 联盟礼物 一键领取. Runs on the icon's red dot
+    or its gift-box badge (helpRewardTips: a filled request), and every ALLIANCE_EVERY anyway: gifts from the
+    alliance's 战锤 rallies come every few minutes. The alliance shop is never opened."""
+    global _alliance_last
+    a = find(b, "hud", name="btnAlliance")
+    badge = b.p.call("Runtime.evaluate", expression=HELP_BADGE_JS, returnByValue=True)["result"].get("value")
+    if a and not a["red"] and not badge and time.time() - _alliance_last < ALLIANCE_EVERY:
+        return
+    _alliance_last = time.time()
     done = []
     for card, word in (("联盟帮助", "帮助全部"), ("联盟礼物", "一键领取")):
         close_popups(b)
@@ -2002,6 +2320,30 @@ def alliance(b):
         if w and safe(w):
             press(b, w, wait=0.6)
             done.append(word)
+        r = find(b, "win", name="btnReceive", text="领取奖励") if card == "联盟帮助" else None
+        if r:
+            press(b, r, wait=1.5)
+            close_popups_until(b, "AllianceHelpPanel_New2")
+            done.append("领取奖励")
+        if card == "联盟帮助" and ask_help(b):
+            done.append("请求帮助 核心建筑设计图")
+        rare = find(b, "win", name="toggle2", text="稀有礼物") if card == "联盟礼物" else None
+        if rare:        # 稀有礼物, other members' gift-pack purchases: free to take, on their own tab
+            press(b, rare, wait=1.0)
+            got = 0     # this tab has no 一键领取: each gift its own 领取
+            for _ in range(20):
+                w = next((i for i in buttons(b, "win") if i["text"].strip() == "领取" and safe(i)), None)
+                if not w:
+                    break
+                press(b, w, wait=1.0)
+                close_popups_until(b, "AllianceGiftPanel")
+                got += 1
+            if got:
+                done.append(f"稀有礼物 x{got}")
+    n = alliance_achievements(b)
+    if n:
+        done.append(f"成就 x{n}")
+    map_order_watch(b)
     log(f"alliance: {done}")
     close_popups(b)
 

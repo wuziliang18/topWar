@@ -188,7 +188,11 @@ def train_all(b, presses=4):
         idle = [i for i in fs if i["idle"] and i["level"] == top]
         if not idle:
             continue
-        if quick_train(b, kind, top):
+        count = Counter(i["level"] for i in fs)
+        # 批量训练 fills every idle queue, lower ones too: an idle pair under the best level would then train
+        # instead of merging, so with one around each best-level factory is trained by hand
+        pair_waiting = any(i["idle"] and i["level"] < top and count[i["level"]] >= 2 for i in fs)
+        if not pair_waiting and quick_train(b, kind, top):
             made += len(idle)
             continue
         for f in idle:
