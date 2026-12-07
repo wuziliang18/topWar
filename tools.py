@@ -606,15 +606,27 @@ def prune_singles(b, kind):
     return gone
 
 
+def top_after_merges(levels):
+    """How many stand on the best level once every lower pair has merged up, training ones included: those merge
+    when their queue is done, so they count as on their way."""
+    count = Counter(levels)
+    top, carry = max(count, default=0), 0
+    for lv in range(min(count, default=0), top):
+        carry = (count[lv] + carry) // 2
+    return count[top] + carry
+
+
 def prune_factories(b, kind):
-    """Delete the idle factories under the kind's best level once its minimum (设置) stand on it: a lower one
-    trains troops that never pair with the best ones."""
+    """Delete the idle factories under the kind's best level once its minimum (设置) stand on it, and only those
+    with no partner on their level (training ones count): a lone one trains troops that never pair with the best
+    ones. A pair stays and merges up, past the minimum if so."""
     fs = buildings(b, kind)
     count = Counter(i["level"] for i in fs)
     top = max(count, default=0)
     if count[top] < setting(b, kind):
         return 0
-    low = sorted((i for i in fs if i["level"] < top and free(kind, i)), key=lambda i: i["level"])
+    low = sorted((i for i in fs if i["level"] < top and count[i["level"]] == 1 and free(kind, i)),
+                 key=lambda i: i["level"])
     gone = sum(1 for i in low if delete_building(b, kind, i))
     if low:
         log(f"tools: prune {kind}: deleted {gone} of {[i['level'] for i in low]}, best lv{top}")
@@ -949,11 +961,12 @@ def upgrade_kind(b, kind, end):
     """Merge a kind's pairs, raise the lone lower ones with 4-into-1 batches and add new ones, until 金矿 all stand
     on their best level at their minimum or more, and each factory kind has its minimum on its best level (设置);
     or nothing changes.
-    Then the factories under the best level are deleted (prune_factories). Busy factories sit out (training ones
-    cannot merge)."""
+    Then the lone factories under the best level are deleted (prune_factories). Busy factories sit out (training
+    ones cannot merge) but count toward the minimum by the level their pairs reach (top_after_merges): nothing is
+    built for a level they will fill."""
     def done(levels):
         if kind in TRAINS:
-            return levels.count(max(levels, default=0)) >= setting(b, kind)
+            return top_after_merges(levels) >= setting(b, kind)
         return len(set(levels)) == 1 and len(levels) >= setting(b, kind)
     for _ in range(12):
         if time.time() > end:

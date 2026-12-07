@@ -642,6 +642,7 @@ def open_search(b, toggle, text):
 
 
 GATHER_EVERY = 1800
+_radar_waiting = False      # a radar 攻击 task found every queue out: gather leaves the next free queue to it
 GATHER_TYPES = ((941, 534, "农田"), (804, 534, "油田"))     # cards of the 资源田 tab, not buttons in the scene
 GATHER_FILE = os.path.join(D, "gather.json")         # {"next": index into GATHER_TYPES}: the types take turns
 _gather_last = 0.0
@@ -657,6 +658,8 @@ def gather(b):
     want = tools.setting(b, "gather")
     if not want or time.time() - _gather_last < GATHER_EVERY or time.time() < _march_full_until:
         return
+    if _radar_waiting:      # radar 攻击 gives commander exp (3 stars), gathering only resources
+        return log("gather: a radar task waits for a march queue, not sending")
     _gather_last = time.time()
     try:
         turn = json.load(open(GATHER_FILE)).get("next", 0)
@@ -2050,7 +2053,8 @@ def radar_tasks(b, max_tasks):
     if s and "免费" in s["text"]:
         press(b, s, wait=1.0)
         log("radar: free power boost")
-    sent, tried = 0, set()
+    global _radar_waiting
+    sent, tried, waiting = 0, set(), False
     for _ in range(max_tasks):
         tasks = [i for i in buttons(b, "win") if "banner/content/" in i["path"] and i["path"] not in tried
                  and (i["name"].isdigit() or i["name"] == "RadarPlayerItem")]
@@ -2083,6 +2087,7 @@ def radar_tasks(b, max_tasks):
             continue
         if act["text"].startswith("攻击") and march_full(b):
             log(f"radar: task {t['name']} needs a march, queues full")
+            waiting = True
             if not open_radar(b):
                 break
             continue
@@ -2117,6 +2122,7 @@ def radar_tasks(b, max_tasks):
             log(f"radar: {act['text'].split(' ')[0]} sent")
         if not open_radar(b):
             break
+    _radar_waiting = waiting
     close_popups(b)
     return sent
 
