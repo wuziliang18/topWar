@@ -62,7 +62,7 @@ def job_label(job):
 # 设置 panel switches: (key, text, default); Bot.on reads them
 CFG_SWITCHES = [("train", "自动造兵", True), ("rts", "自动刷精英挑战上一关", True), ("hunt", "自动打同级黑暗军团", False)]
 # 设置 panel rows: (key, text, default, min, max); tools.setting reads the values the page stores under these keys
-CFG_ROWS = [("金矿", "金矿最少", 10, 1, 16), ("兵工厂", "兵工厂最高级最少", 4, 1, 16), ("造船厂", "造船厂最高级最少", 4, 1, 16),
+CFG_ROWS = [("金矿", "金矿最少", 10, 1, 40), ("兵工厂", "兵工厂最高级最少", 4, 1, 16), ("造船厂", "造船厂最高级最少", 4, 1, 16),
             ("飞机厂", "飞机厂最高级最少", 4, 1, 16), ("gather", "采集队数", 2, 0, 3),
             ("hunt_up", "打怪比我高几级", 5, 0, 10), ("hunt_keep", "打怪保留体力", 0, 0, 100)]
 # Pause button shown in the page header of the bot Chrome. It only flips localStorage.twbot_pause;

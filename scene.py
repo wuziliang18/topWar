@@ -1442,8 +1442,40 @@ def use_bag_items(b):
         wait_change(b, ["BagPanel"], 1.5)
         opened.append(found)
         close_popups_until(b, "BagPanel")
-    log(f"bag: opened {opened}, parts merged: {merge_parts(b)}")
+    log(f"bag: opened {opened}, soldiers {use_soldiers(b)}, parts merged: {merge_parts(b)}")
     close_popups(b)
+
+
+def use_soldiers(b):
+    """士兵 tab: units handed out as items (解锁新兵种's 领取士兵 and the like). 使用 puts them on owned land or sea
+    tiles with no confirm box. The names used; stops when a use leaves the stack as it was (no tile free)."""
+    import tools
+    tab = find(b, "win", name="toggle2")
+    if not tab:
+        return []
+    b.click(tab["x"], tab["y"], wait=0.8)
+    used = []
+    for _ in range(20):
+        it = next((i for i in bag_items(b) if i["in"]), None)
+        if not it:
+            break
+        b.click(it["x"], it["y"], wait=0.6)
+        name = bag_selected(b)
+        use = find(b, "win", name="useBtn")
+        if not use or use["text"].strip() != "使用" or not safe(use):
+            break
+        h, add = find(b, "win", name="Handle"), find(b, "win", name="btn_add")
+        if h and add:
+            tools.drag(b, (h["x"], h["y"]), (add["x"] - 15, h["y"]))
+            time.sleep(0.5)
+        press(b, use, wait=1.0)
+        close_popups_until(b, "BagPanel")
+        left = next((i for i in bag_items(b) if i["id"] == it["id"]), None)
+        if left and left["n"] == it["n"]:
+            log(f"bag: {name} not used ({tips(b)[-60:]})")
+            break
+        used.append(f"{name} x{it['n'] - (left['n'] if left else 0)}")
+    return used
 
 
 def merge_parts(b):
@@ -1476,7 +1508,7 @@ ARSENAL_TABS = ("toggle", "toggle2", "toggle3")     # 陆军, 海军, 空军
 
 def strengthen(b):
     """强化: parts get better by merging in the bag's 强化 tab (merge_parts, in the bag step); this step puts the
-    best ones on. The 军火库's 一键安装 fills empty slots and swaps in better parts, for each troop type. Free.
+    best ones on. The 军火库's 一键安装 fills empty slots, swap_parts swaps in better parts, for each troop type. Free.
     Runs when the 军火库 button has a dot, otherwise once an hour."""
     global _arsenal_last
     btn = map_button(b, "BtnArmyEquipNew")
@@ -1487,7 +1519,7 @@ def strengthen(b):
         return log("strengthen: 军火库 button not on screen")
     btn = map_button(b, "BtnArmyEquipNew")
     b.click(btn["x"], btn["y"], wait=1.5)
-    installed = []
+    installed, replaced = [], []
     for name in ARSENAL_TABS:
         tab = find(b, "win", name=name)
         if not tab:
@@ -1497,8 +1529,55 @@ def strengthen(b):
         if go and go["text"].strip() == "一键安装" and go["on"]:
             press(b, go, wait=1.0)
             installed.append(tab["text"].split()[0])
-    log(f"strengthen: 一键安装 on {installed}")
+        replaced += swap_parts(b, tab["text"].split()[0])
+    log(f"strengthen: 一键安装 on {installed}, replaced {replaced}")
     close_popups(b)
+
+
+ARSENAL_RED_JS = """(() => {
+  // the open troop type's slots (Posnode/1..5) whose red dot (renpoint) is up: a better part is in stock
+  const v = cc.director.getScene().getComponentInChildren('ArmyStrengthViewNew');
+  const pos = []; const f = n => { if (n.name === 'Posnode') pos.push(n); n.children.forEach(f); }; v && f(v.node);
+  return pos.length ? pos[0].children.filter(k => k.activeInHierarchy && (() => { const e = k.getChildByName('equipiotem');
+    const r = e && e.getChildByName('renpoint'); return !!(r && r.activeInHierarchy); })()).map(k => k.name) : [];
+})()"""
+PART_PICK_JS = """(() => {
+  // 部件列表's stock: the part the game marks 推荐 (recommendTip) for this slot
+  const p = cc.director.getScene().getComponentInChildren('ArmyEquipListPopupNew');
+  const s = p && p.node.activeInHierarchy && p.node.getComponentsInChildren(cc.ScrollView)[0];
+  const k = s && s.content.children.find(c => c.activeInHierarchy && c.getChildByName('recommendTip')
+    && c.getChildByName('recommendTip').activeInHierarchy);
+  return k ? k.name : null;
+})()"""
+
+
+def swap_parts(b, troop):
+    """In the open troop type, each slot with a red dot: its 部件列表's 推荐 part, then 更换; with none, 升级, which
+    folds same-level parts from stock into the one on. Both free, no confirm box. A full set shows 一键卸下 where
+    一键安装 was, so a better part never goes on without this. A slot is retried while a press keeps working."""
+    done, tried = [], set()
+    for _ in range(10):
+        k = next((k for k in b.p.call("Runtime.evaluate", expression=ARSENAL_RED_JS, returnByValue=True)["result"]
+                  .get("value") or [] if k not in tried), None)
+        if k is None:
+            break
+        slot = next((i for i in buttons(b, "win") if i["path"].endswith(f"Posnode/{k}/equipiotem/propitemnode/PropItem")),
+                    None)
+        if not slot or "ArmyEquipListPopupNew" not in press(b, slot, wait=1.0):
+            tried.add(k)
+            continue
+        pick = b.p.call("Runtime.evaluate", expression=PART_PICK_JS, returnByValue=True)["result"].get("value")
+        part = pick and next((i for i in buttons(b, "win") if i["path"].endswith(f"content/{pick}/unlockNode")), None)
+        if part:
+            b.click(part["x"], part["y"], wait=0.8)
+        go = find(b, "win", name="replaceBtn", text="更换") if part else find(b, "win", name="upgradeBtn", text="升级")
+        if go and safe(go):
+            press(b, go, wait=1.2)
+            done.append(f"{troop}{k} {go['text'].strip()}")
+        else:
+            tried.add(k)
+        close_popups_until(b, "ArmyEquipAndScienceMainPanel")
+    return done
 
 
 HQ_LEVEL_JS = """(() => {
