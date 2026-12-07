@@ -23,8 +23,8 @@ CLOSE_NAME = re.compile(r"^(close|closenode|closebutton|btnclose|btn_close|close
 CLAIM_PATH = ("getRewardNode/can",
               "MainUIBattleTipsNew/banner/box/btnGetReward",                        # 战斗力 milestone chest
               "prefabFinancialCenter/contentNode/1/1/nodeTop/btnGetFreeReward")     # 金融中心 每日补给's free gift
-# HUD icons the red-dot sweep never opens: the shop, first-charge and gift offers, and the
-# bag, mail, alliance and hero icons that have their own steps
+# HUD icons the red-dot sweep's loop never opens: the shop (gift_shop_free takes its one free reward), first-charge
+# and gift offers, and the bag, mail, alliance and hero icons that have their own steps
 SKIP_HUD = ("giftShopNodeNew", "IconFirstCharge", "IconMainGift", "btnBag", "btnMail", "btnAlliance",
             "btnHero")
 
@@ -415,9 +415,34 @@ def vip_chest(b):
     return got
 
 
+GIFT_SHOP_EVERY = 4 * 3600
+_gift_shop_last = 0.0
+
+
+def gift_shop_free(b):
+    """礼包商城 (giftShopNodeNew, skipped by the sweep: its 成长基金 dot stays up for the paid fund): every few hours,
+    特惠礼包's 免费奖励 (detailBtn2) when it shows a red dot. Nothing else in it is pressed."""
+    global _gift_shop_last
+    if time.time() - _gift_shop_last < GIFT_SHOP_EVERY:
+        return 0
+    icon = next((i for i in buttons(b, "hud") if i["name"] == "giftShopNodeNew" and i["red"]), None)
+    if not icon:
+        return 0
+    _gift_shop_last = time.time()
+    if "prefabGiftShop" not in press(b, icon, wait=2.0):
+        return close_popups(b) and 0
+    free = next((i for i in buttons(b, "win") if i["path"].endswith("bgtop_PreferentialGift/detailBtn2") and i["red"]
+                 and i["text"].strip().startswith("免费") and safe(i)), None)
+    if free:
+        press(b, free, wait=1.5)
+    log(f"red dot 礼包商城: claimed {int(bool(free))}")
+    close_popups(b)
+    return int(bool(free))
+
+
 def red_dot_sweep(b):
     """HUD icons with a red dot (activities, events): open, claim what is free, close."""
-    total, seen = vip_chest(b), set()
+    total, seen = vip_chest(b) + gift_shop_free(b), set()
     for _ in range(8):
         icons = [i for i in buttons(b, "hud") if i["red"] and i["name"] not in SKIP_HUD and safe(i)
                  and i["path"] not in seen]
@@ -429,6 +454,7 @@ def red_dot_sweep(b):
         if not after:
             log(f"red dot {i['name']}: nothing opened")
             continue
+        time.sleep(1.5)     # the tab strip's red dots come up a moment after the window (常规活动 missed 韦德的礼物)
         got = panel_claim(b)
         log(f"red dot {i['name']} {after[-1]}: claimed {got}")
         total += got
@@ -1230,7 +1256,7 @@ def close_popups_until(b, name):
 
 # bag items opened whenever the bag is: chests, diamond and food packs, recruit tickets. Not items that place something
 # (加油站, 空投支援 put a building or troops on the base), move the city or need a target
-BAG_OPEN = re.compile(r"(箱|招募券)$|抽奖|^(钻石|粮食|石油)\d+K?$|^雷达任务$")
+BAG_OPEN = re.compile(r"(箱|招募券|抽卡券)$|抽奖|^(钻石|粮食|石油)\d+K?$|^雷达任务$")
 # 科技道具自选箱 asks which of four chests: the unit whose 作战指挥所 tech (单位等级) is lowest, as hq_tech last read
 # it. Ties go to the first; with no reading yet (just restarted) the box waits for hq_tech
 BAG_PICK = {"320000": "陆军科技宝箱", "321000": "海军科技宝箱", "322000": "空军科技宝箱"}
@@ -1558,8 +1584,9 @@ MINE_JS = """(() => {
 
 MINE_READY_JS = """(() => {
   // the open dig's 派遣条件 (SSR / 星级 / 等级 counts) are met by the heroes picked: the game's own flag
-  const n = cc.find('UICanvas/PopLayer/UIFrameNone/CONTENT/MineCaveHomeMineDetailPanel');
-  const c = n && n.activeInHierarchy && n.getComponent('MineCaveHomeMineDetailPanel');
+  // found by class: it sits in a second UIFrameNone next to MineCaveHomePanel's, which cc.find's path would hit first
+  const C = cc.js._registeredClassNames['MineCaveHomeMineDetailPanel'];
+  const c = C && cc.director.getScene().getComponentsInChildren(C).find(x => x.node.activeInHierarchy);
   return !!(c && c._isCanSendArmy);
 })()"""
 
