@@ -73,7 +73,9 @@
       const s = spot(n);
       if (!s) continue;
       const clip = clipped(n), on = s[0] >= r.left && s[0] <= r.right && s[1] >= r.top && s[1] <= r.bottom && !clip;   // off-screen map buttons too
-      out.push({name: n.name, text: texts(n), layer: boxes.includes(root) ? 'MsgBox' : layerOf(n), path: path(n), red: redCell(n), on, clip, x: s[0], y: s[1]});
+      // checked: a tick box's or tab's state (cc.Toggle is a cc.Button), null for plain buttons
+      out.push({name: n.name, text: texts(n), layer: boxes.includes(root) ? 'MsgBox' : layerOf(n), path: path(n), red: redCell(n), on, clip, x: s[0], y: s[1],
+                checked: b instanceof cc.Toggle ? b.isChecked : null});
     }
   }
   // wins: open windows bottom to top, by their content panel's name (BagPanel, RadarTaskPrefab ...)

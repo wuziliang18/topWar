@@ -892,35 +892,7 @@ def build_kind(b, kind, rounds=2, batch=4):
 
 
 
-# ---- 扩建: merge up, keep each kind at its 设置 minimum, more 金矿 as far as the free ground allows ----
-
-EXPAND_MAX = next(r[4] for r in bot.CFG_ROWS if r[0] == "金矿")   # our own ceiling, not the game's: every building is more to merge
-TROOP_ROOM = {"兵工厂": 4, "飞机厂": 4}     # ground tiles its 4-troop batch needs
-
-
-def free_slots(isl, pt, keep_off=()):
-    """How many 2x2 buildings still fit on the free ground (pt 1) or sea (pt 0): the best coset, packed greedily."""
-    u = {"id": "", "group": 0, "w": 2, "h": 2, "pt": pt}
-    best = 0
-    for c in {coset(p) for p in isl.terrain(u)}:
-        taken, n = set(keep_off), 0
-        for p in sorted(isl.terrain(u)):
-            if coset(p) == c and isl.fits(u, p, keep_off=taken):
-                taken |= set(foot(p, 2, 2))
-                n += 1
-        best = max(best, n)
-    return best
-
-
-def plan_growth(isl, counts):
-    """[(kind, why)]: another 金矿 while the free ground keeps room for every factory's troops. Factories do not
-    grow: troops are capped by the merge tech, more factories only make more of the same level."""
-    ground = sum(1 for t in isl.ground if t not in isl.own) \
-        - sum(TROOP_ROOM.get(k, 0) * counts.get(k, 0) for k in TROOP_ROOM)
-    if counts.get("金矿", 0) < EXPAND_MAX and ground >= 4 and free_slots(isl, 1) >= 1:
-        return [("金矿", f"room left {ground}")]
-    return []
-
+# ---- 扩建: merge up, keep each kind at its 设置 minimum ----
 
 UPGRADE = ("金矿", *FACTORY.values())
 
@@ -941,8 +913,8 @@ def expand(b, budget=EXPAND_BUDGET):
     2. 金矿 up to its best level and at least its minimum, factories up to their minimum on their best level and the
        lower ones deleted: upgrade_kind
     3. train every kind (unless 自动造兵 is off)
-    Extra 金矿 on free ground (plan_growth) and the island tidy (arrange) are left to the page's buttons: the player
-    lays the island out by hand.
+    More 金矿 (造8合1) and the island tidy (一键整理) are left to the page's buttons: the player lays the island out
+    by hand.
     Gold only."""
     end = time.time() + budget
     scene.store_merge(b)

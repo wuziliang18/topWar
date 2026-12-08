@@ -49,7 +49,7 @@ STEP_SECONDS = 180      # one step may not run longer than this
 
 # names of "act:kind" jobs, shown in the page (BUTTON_JS) and in the notification when a job ends
 JOB_ACT_NAMES = {"merge": "合并", "build": "造8合1", "build4": "造4合1", "merge2": "合并两次", "train": "全部生产",
-                 "clean": "合并整理", "arrange": "一键整理", "expand": "按空地扩建",
+                 "clean": "合并整理", "arrange": "一键整理", "expand": "扩建",
                  "latest": "最新关", "prev": "上一关"}
 JOB_KIND_NAMES = {"all": "全部兵种", "island": "全岛", "rts": "精英挑战"}
 
@@ -227,6 +227,8 @@ BUTTON_JS = BUTTON_JS.replace("__BUTTON_VER__", BUTTON_VER)
 
 
 class Bot:
+    spent = 0       # diamonds the running step spent as the player allowed (寻宝行会), see watch_diamonds
+
     def __init__(self):
         self.p = Page()
         self.full_now = False                 # 立即执行全流程 clicked in the page
@@ -334,9 +336,11 @@ class Bot:
         return int(v) if v and v.isdigit() else None
 
     def watch_diamonds(self, name, before):
-        """Diamonds are never spent: a step that lowered them pauses the bot for a person to look."""
+        """Diamonds are spent only where the player allowed it (寻宝行会, counted in self.spent): a step that lowered
+        them by more pauses the bot for a person to look."""
         after = self.diamonds()
-        if before is not None and after is not None and after < before:
+        spent, self.spent = self.spent, 0
+        if before is not None and after is not None and after < before - spent:
             log(f"ERROR diamonds dropped during {name}: {before} -> {after}; pausing")
             open(PAUSE, "w").close()
 
@@ -377,7 +381,7 @@ class Bot:
         self.step_times, t0 = [], time.time()
         # first thing after a start, then hourly; one more step's time past the budget for the closing train_all
         self.run_step("expand", self.expand, seconds=tools.EXPAND_BUDGET + STEP_SECONDS)
-        for name, fn in (("collect", scene.collect), ("tasks", scene.claim_tasks), ("bounty", scene.bounty), ("rally", scene.auto_rally), ("radar", scene.radar), ("gather", scene.gather), ("hunt", scene.hunt), ("truck", scene.truck), ("mine", scene.mine_cave), ("adventure", scene.adventure), ("rts", scene.rts_farm),
+        for name, fn in (("collect", scene.collect), ("tasks", scene.claim_tasks), ("bounty", scene.bounty), ("rally", scene.auto_rally), ("radar", scene.radar), ("gather", scene.gather), ("hunt", scene.hunt), ("truck", scene.truck), ("treasure", scene.treasure_shop), ("mine", scene.mine_cave), ("adventure", scene.adventure), ("rts", scene.rts_farm),
                          ("red dots", scene.red_dot_sweep), ("hero recruit", scene.hero_recruit), ("hero upstar", scene.hero_upstar), ("talent", scene.talent),
                          ("alliance", scene.alliance), ("donate", scene.alliance_donate), ("build donate", scene.alliance_build_donate), ("mail", scene.mail),
                          ("bag", scene.use_bag_items),      # after alliance gifts and mail, which fill the bag

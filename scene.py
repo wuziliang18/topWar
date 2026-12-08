@@ -134,7 +134,10 @@ def join_rally(b, on):
     if not j or _radar_waiting or time.time() < max(_rally_try_until, _march_full_until):
         return False
     _rally_try_until = time.time() + 60
-    bubble = tips(b)
+    # the bubble sits in the HUD (MainUIWrapper), which tips() leaves out: its text comes with its own buttons
+    bubble = " ".join(i["text"] for i in on if "prefabAssemblyMailTips" in i["path"])
+    if any(re.search("发起[^！!]*" + k, bubble) for k in _rally_used_up):
+        return False        # its 队员奖励次数 are used up today (auto_rally): a join would only take a queue from hunting
     after = press(b, j, wait=1.5)
     if "NBattleMain" in after:
         # sample for the march-time check: the bubble's and the lineup panel's text, till its format is known
@@ -598,18 +601,23 @@ def alliance_donate(b):
 RALLY_EVERY = 600
 _rally_last = 0.0
 _auto_join_on = None        # 自动加入 as last read; the panel is opened only to change it or to read its time again
+_rally_read = 0.0           # the 自动加入 panel is read again this often while on, for the 队员奖励次数
+RALLY_READ_EVERY = 1800
+_rally_used_up = set()      # the RALLY_REWARD_TYPES whose 队员奖励次数 auto_rally last read as used up
+RALLY_REWARD_TYPES = (("战锤", "checkNode/New Layout/ShareToggle"), ("难民营", "checkNode3/New Layout/refugeeToggle"))
 _auto_join_until = 0.0      # when 自动加入 runs out, read off its 剩余时间: gather keeps a queue free for rallies till then
 
 
 def auto_rally(b):
     """集结 → 自动加入, the game's own auto-join (free, 8 h a time; 战锤 and 难民营 give 队员奖励 and
-    对决 points): kept on beside hunting, a join takes one soldier and a free queue. The ticked types are kept as the player left them."""
-    global _rally_last, _auto_join_until, _auto_join_on
+    对决 points): kept on beside hunting, a join takes one soldier and a free queue. The ticked types are kept as the
+    player left them, but 战锤 and 难民营 only while their 队员奖励次数 are not used up today (RALLY_REWARD_TYPES)."""
+    global _rally_last, _auto_join_until, _auto_join_on, _rally_read
     if time.time() - _rally_last < RALLY_EVERY:
         return
-    if _auto_join_on and time.time() < _auto_join_until:
+    if _auto_join_on and time.time() < _auto_join_until and time.time() - _rally_read < RALLY_READ_EVERY:
         return
-    _rally_last = time.time()
+    _rally_last = _rally_read = time.time()
     a = find(b, "hud", name="btnAlliance")
     if not a or "AllianceMainPanelNew" not in press(b, a, wait=1.5):
         return close_popups(b)
@@ -619,11 +627,23 @@ def auto_rally(b):
     j = find(b, "win", name="Btn_join")
     if not j or "AutoAssemlbyPanel" not in press(b, j, wait=1.5):
         return close_popups(b)
-    off = "剩余时间： 未开启" in tips(b)
-    if off:
+    text = tips(b)
+    off = "剩余时间： 未开启" in text
+    # a type whose 队员奖励次数 are used up today (战锤 50/50) gives nothing more: untick it so its rallies leave the
+    # queue to hunting; tick it again once the count is back under the top
+    changed = []
+    for kind, node in RALLY_REWARD_TYPES:
+        m = re.search(kind + r"\s*队员奖励次数：\s*(\d+)/(\d+)", text)
+        if m:
+            (_rally_used_up.add if int(m[1]) >= int(m[2]) else _rally_used_up.discard)(kind)
+        t = m and find(b, "win", path=node)
+        if t and t["checked"] != (int(m[1]) < int(m[2])):
+            b.click(t["x"], t["y"], wait=1.0)
+            changed.append(f"{kind} {'off' if t['checked'] else 'on'} ({m[1]}/{m[2]})")
+    if off or changed:
         press(b, find(b, "win", name="btnSave"), wait=1.5)
         left = re.search(r"剩余时间： (\S+)", tips(b))
-        log(f"rally: 自动加入 switched on, {left.group(1) if left else '?'} left")
+        log(f"rally: 自动加入 switched on{', ' + ', '.join(changed) if changed else ''}, {left.group(1) if left else '?'} left")
     left = re.search(r"剩余时间： (\d+):(\d+):(\d+)", tips(b))
     _auto_join_until = time.time() + (int(left[1]) * 3600 + int(left[2]) * 60 + int(left[3]) if left else 0)
     _auto_join_on = bool(left)
@@ -835,39 +855,34 @@ def open_search(b, toggle, text):
 
 GATHER_EVERY = 1800
 _radar_waiting = False      # a radar 攻击 task found every queue out: gather leaves the next free queue to it
-GATHER_TYPES = ((941, 534, "农田"), (804, 534, "油田"))     # cards of the 资源田 tab, not buttons in the scene
-GATHER_FILE = os.path.join(D, "gather.json")         # {"next": index into GATHER_TYPES}: the types take turns
+# a card of the 资源田 tab, not a button in the scene. Only 金矿: besides gold it may drop 金矿设计图, which 金矿合成等级上限
+# (310000) is researched with; 油田 (804, 534) and 农田 (941, 534) give resources only
+GATHER_FIELD = (667, 534, "金矿")
 _gather_last = 0.0
 
 
 def gather(b):
     """采集 on the world map: while fewer marches are out than 设置's 采集队数 (default 2 of the 3 queues, one left for
-    the radar), send one more, 农田 and 油田 in turn: 搜索 → 资源田 → the lowest level → 采集 → 一键上阵 → 出征.
+    the radar; at 0, still 1 once 战锤's 队员奖励次数 are used up today), send one more to a 金矿 field: 搜索 → 资源田 → the lowest level → 采集 → 一键上阵 → 出征.
     Troops out gathering cannot merge until they come home. Gathering is not a battle; marches come home by
     themselves."""
     import tools
     global _gather_last
-    want = tools.setting(b, "gather")
+    # with 战锤's 队员奖励次数 used up (auto_rally) its queue goes gathering; the other is left to hunting
+    want = tools.setting(b, "gather") or (1 if "战锤" in _rally_used_up else 0)
     if not want or time.time() - _gather_last < GATHER_EVERY or time.time() < _march_full_until:
         return
     if _radar_waiting:      # radar 攻击 gives commander exp (3 stars), gathering only resources
         return log("gather: a radar task waits for a march queue, not sending")
     _gather_last = time.time()
-    try:
-        turn = json.load(open(GATHER_FILE)).get("next", 0)
-    except (OSError, ValueError, AttributeError):
-        turn = 0
     to_world(b)
     for _ in range(want):
         out = march_out(b)
         free = 1 if time.time() < _auto_join_until else 0      # a queue left for 自动加入's rallies (战锤)
         if out is None or out[0] >= min(want, out[1] - free):
             break
-        x, y, kind = GATHER_TYPES[turn % len(GATHER_TYPES)]
-        if not gather_one(b, x, y, kind):
+        if not gather_one(b, *GATHER_FIELD):
             break
-        turn += 1
-        json.dump({"next": turn % len(GATHER_TYPES)}, open(GATHER_FILE, "w"))
     close_popups(b)
 
 
@@ -1057,7 +1072,7 @@ def hunt(b):
     if _radar_waiting:      # a radar 攻击 task gets the next free queue first, as in gather
         return log("hunt: a radar task waits for a march queue, not sending")
     t = b.p.call("Runtime.evaluate", expression=DROID_JS, returnByValue=True)["result"].get("value")
-    if t is not None and 0 <= t <= 2400:    # droid's rally window: its queue is kept free
+    if t is not None and 0 <= t <= 2400:    # every day from the reset to the droid's end: queues kept free for it
         return log("hunt: 联盟机甲 time, queues kept for its rally")
     # the game's own 自动打野 spends the same 体力 on the same monsters: while its time lasts the 体力 is its own,
     # and once 体力 is back a stopped queue is sent out again (the player set it up, whatever 设置 says)
@@ -1091,12 +1106,21 @@ def hunt(b):
     close_popups(b)
 
 
-def hunt_one(b, level):
-    """One attack on the nearest 黑暗军团 of level, from the world map. True when the march went, "weak" when
-    hunt_march held it back, False otherwise."""
-    if not open_search(b, "toggle1", "敌军"):
-        log("hunt: search panel did not open")
-        return False
+HUNT_TYPES = ("黑暗陆军", "黑暗海军", "黑暗空军")     # the player's order, each one the fallback of the one before
+
+
+def hunt_types():
+    """黑暗陆军 first while any 单位等级 tech (陆、海、空) is under 作战指挥所's level: its drops level the units up. Once all
+    three stand at it, 黑暗海军 first (merging); 黑暗空军 is last either way."""
+    lv = [unit_tech.get(k) for k in BAG_PICK]
+    core = unit_tech.get(HQ_CORE)
+    if core and all(v is not None and v >= core for v in lv):
+        return ("黑暗海军", "黑暗陆军", "黑暗空军")
+    return HUNT_TYPES
+
+
+def hunt_search(b, level, kind):
+    """In the open 搜索 panel: set the level and search. True when a 黑暗军团 of it shows."""
     shown = lambda: int(re.sub(r"\D", "", b.p.call("Runtime.evaluate", expression=LEVEL_JS, returnByValue=True)["result"].get("value") or "") or 0)
     for _ in range(40):                 # the slider stops at the highest level unlocked
         now = shown()
@@ -1109,8 +1133,30 @@ def hunt_one(b, level):
             break
     go = find(b, "win", name="btnFix", text="搜索")
     if not go or "NWorldMapEnemy" not in press(b, go, wait=3.5):
-        log(f"hunt: no lv{shown()} found")
+        log(f"hunt: no lv{shown()} {kind} found")
         close_popups(b)
+        return False
+    return True
+
+
+def hunt_one(b, level):
+    """One attack on the nearest 黑暗军团 of level, from the world map. True when the march went, "weak" when
+    hunt_march held it back, False otherwise."""
+    for kind in hunt_types():
+        to_world(b)         # a failed hunt_search closes its panel through close_popups, which goes home
+        if not open_search(b, "toggle1", "敌军"):
+            log("hunt: search panel did not open")
+            return False
+        t = find(b, "win", name="toggleItemMonster", text=kind)
+        if t:
+            b.click(t["x"], t["y"], wait=0.8)
+        for _ in range(10):     # the kind's level row comes back a moment after the switch: 等级 reads empty till then
+            if re.search(r"\d", b.p.call("Runtime.evaluate", expression=LEVEL_JS, returnByValue=True)["result"].get("value") or ""):
+                break
+            time.sleep(0.3)
+        if hunt_search(b, level, kind):
+            break
+    else:
         return False
     attack = find(b, "win", name="Btn", text="攻击 -5")
     if not attack or not safe(attack):
@@ -1123,7 +1169,7 @@ def hunt_one(b, level):
         return False
     went = hunt_march(b)
     if went != "weak":
-        log(f"hunt: lv{level} {'attack sent' if went else 'not sent'}")
+        log(f"hunt: lv{level} {kind} {'attack sent' if went else 'not sent'}")
     if went is not True:
         close_popups(b)
     return went
@@ -1140,12 +1186,12 @@ TRUCK_JS = r"""(() => {
   const on = (c, k) => { const x = c.getChildByName(k); return !!(x && x.active); };
   return lay.children.map(c => on(c, 'rewardNode') ? 'reward' : on(c, 'AddNode') ? 'add' : on(c, 'LockNode') ? 'lock' : 'truck');
 })()"""
-TRUCK_ROW_JS = r"""(() => {
-  // the 每日军情 row of 卡车争夺: its 前往 button's screen point is read by name afterwards
-  const l = cc.find('UICanvas').getComponentsInChildren(cc.Label).find(l => l.node.activeInHierarchy && l.string === '卡车争夺');
+DAILY_ROW_JS = r"""((title) => {
+  // the 每日军情 row of a title (卡车争夺, 寻宝行会): its 前往 button's screen point is read by name afterwards
+  const l = cc.find('UICanvas').getComponentsInChildren(cc.Label).find(l => l.node.activeInHierarchy && l.string === title);
   let n = l && l.node; while (n && !/^\d+$/.test(n.name)) n = n.parent;
   return n ? n.name : null;
-})()"""
+})(%s)"""
 
 
 def truck(b):
@@ -1161,10 +1207,7 @@ def truck(b):
     if not icon or "openBuildingViewPrefab" not in press(b, icon, wait=1.5):
         log("truck: 每日军情 did not open")
         return close_popups(b)
-    row = b.p.call("Runtime.evaluate", expression=TRUCK_ROW_JS, returnByValue=True)["result"].get("value")
-    go = row and next((i for i in buttons(b, "win") if i["path"].endswith(f"content/{row}/goBtn")), None)
-    if go and not go["on"] and scroll_into_view(b, go, [i for i in buttons(b, "win") if i["on"]]):    # the row moved down
-        go = next((i for i in buttons(b, "win") if i["path"].endswith(f"content/{row}/goBtn")), go)
+    row, go = daily_row(b, "卡车争夺")
     if not go or "TruckMainPanel" not in press(b, go, wait=3.0):
         log(f"truck: 卡车争夺 did not open (row {row}, button {go and (go['on'], go['x'], go['y'])})")
         return close_popups(b)
@@ -1200,6 +1243,143 @@ def truck(b):
     # why it stopped: the slots (add, reward, truck, lock) against the Item buttons found, and the sends left today
     log(f"truck: claimed {claimed}, sent {sent}, slots={state} items={len(slots)} left={left.group(1) if left else None} "
         f"next in {int(_truck_until - time.time())}s")
+    close_popups(b)
+
+
+def daily_row(b, title):
+    """The 前往 of a 每日军情 row (the window open), scrolled into view: (row, button or None). The list builds its
+    rows as they scroll in: a row further down (寻宝行会) is not there until the list is dragged up."""
+    import tools
+    for _ in range(6):
+        row = b.p.call("Runtime.evaluate", expression=DAILY_ROW_JS % json.dumps(title), returnByValue=True)["result"].get("value")
+        if row:
+            break
+        tools.drag(b, (800, 650), (800, 250))
+        time.sleep(1.0)
+    go = row and next((i for i in buttons(b, "win") if i["path"].endswith(f"content/{row}/goBtn")), None)
+    if go and not go["on"] and scroll_into_view(b, go, [i for i in buttons(b, "win") if i["on"]]):    # the row moved down
+        go = next((i for i in buttons(b, "win") if i["path"].endswith(f"content/{row}/goBtn")), go)
+    return row, go
+
+
+TREASURE_EVERY = 600            # a 宝藏商店 stays open for about an hour
+TREASURE_FILE = os.path.join(D, "treasure_shops.json")     # {shop id: its end time}: shops already looked through
+TREASURE_DISCOUNT = 50          # buy a hero's 碎片 at this many percent off or more
+_treasure_last = 0
+TREASURE_JS = r"""((what) => {
+  // 寻宝行会 信息板: the listed shops (what 'list'), or the open 宝藏商店's items (what 'shop'), with screen points
+  const r = cc.game.canvas.getBoundingClientRect(), d = cc.view.getDesignResolutionSize();
+  const spot = n => { const cam = cc.Camera.findCamera(n), cw = cam.node.convertToWorldSpaceAR(cc.v2(0, 0)),
+                            w = n.convertToWorldSpaceAR(cc.v2(0, 0)), k = cam.zoomRatio * r.height / d.height;
+                      return [Math.round(r.left + r.width / 2 + (w.x - cw.x) * k), Math.round(r.top + r.height / 2 - (w.y - cw.y) * k)]; };
+  const all = (n, name, out) => { if (n.name === name && n.activeInHierarchy) out.push(n); n.children.forEach(c => all(c, name, out)); return out; };
+  const text = (n, name) => { const c = all(n, name, [])[0], l = c && c.getComponent(cc.Label); return l ? l.string : ''; };
+  if (what === 'list') {
+    const p = cc.find('UICanvas/PopLayer/UIFrameNone/CONTENT/TreasureMapMsgListPanel');
+    if (!p || !p.activeInHierarchy) return null;
+    // a cell is tapped at its middle: only one whose middle is well inside the list's view (cell, content, view)
+    return all(p, 'itemcell', []).map(n => { const t = n.getComponent('TreasureMapMsgItem')._tmpData || {},
+                                                  v = n.parent.parent, y = n.getBoundingBoxToWorld().center.y,
+                                                  // the view's own rect: its bounding box takes in the cells scrolled out
+                                                  lo = v.convertToWorldSpaceAR(cc.v2(0, -v.anchorY * v.height)).y, hi = lo + v.height;
+      return {id: String(t.id), end: t.endTime, type: t.type, xy: spot(n), seen: y > lo + 40 && y < hi - 40}; });
+  }
+  const p = cc.find('UICanvas/PopLayer/UIFrameScreen/CONTENT/TreasureMapShopPanel');
+  if (!p || !p.activeInHierarchy) return null;
+  return all(p, 'prefabLimitedShopCellNode', []).filter(n => text(n, 'LabName')).map(n => ({
+    name: text(n, 'LabName'), price: text(n, 'priceLabel'), off: text(n, 'discountLabel'), left: text(n, 'canBuyCountLabel'),
+    xy: spot(all(n, 'itemButton', [])[0] || n)}));
+})(%s)"""
+
+
+OWNED_HEROES_JS = """(() => {
+  // the names of the heroes the player has
+  try { const L = __require('LocalManager').LOCAL;
+        return HeroController.getInstance().getHaveHeroList().map(h => L.getText(h._name)); } catch (e) { return null; }
+})()"""
+
+
+def treasure_wanted(item, owned):
+    """A 碎片 of a hero the player does not have yet (not the 万能 ones) at TREASURE_DISCOUNT percent off or more,
+    still on sale today."""
+    off = re.fullmatch(r"-(\d+)%", item["off"].strip())
+    name = item["name"].strip()
+    return (name.endswith("碎片") and "万能" not in name and name[:-2] not in owned and off
+            and int(off.group(1)) >= TREASURE_DISCOUNT and not re.search(r"剩余\s*0", item["left"]))
+
+
+def treasure_shop(b):
+    """寻宝行会 (每日军情) 信息板 世界宝藏 宝藏商店: other players' shops. Each new one is opened once and its wanted
+    items (treasure_wanted) bought, paid with diamonds as the player allowed; the shops looked through are kept in
+    TREASURE_FILE so the next round opens only new ones."""
+    global _treasure_last
+    if time.time() - _treasure_last < TREASURE_EVERY:
+        return
+    _treasure_last = time.time()
+    try:
+        seen = json.load(open(TREASURE_FILE))
+    except (OSError, ValueError):
+        seen = {}
+    seen = {k: v for k, v in seen.items() if v > time.time()}
+    owned = b.p.call("Runtime.evaluate", expression=OWNED_HEROES_JS, returnByValue=True)["result"].get("value")
+    if owned is None:       # unread, a hero already had could be bought: wait for the next round
+        return log("treasure: heroes unreadable, skipped")
+    icon = find(b, "hud", path="DailyQuestNode/icon")    # on the home island and the world map
+    if not icon or "openBuildingViewPrefab" not in press(b, icon, wait=1.5):
+        log("treasure: 每日军情 did not open")
+        return close_popups(b)
+    _, go = daily_row(b, "寻宝行会")
+    if not go or "TreasureMapTaskNode" not in press(b, go, wait=2.5):
+        log("treasure: 寻宝行会 did not open")
+        return close_popups(b)
+    msg = find(b, "win", name="msgButton")
+    if not msg or "TreasureMapMsgListPanel" not in press(b, msg, wait=2.0):
+        log("treasure: 信息板 did not open")
+        return close_popups(b)
+    for tab in ("ToggleContainer/toggle2", "ToggleContainer2/toggle2"):      # 世界宝藏, then 宝藏商店
+        t = find(b, "win", path=tab)
+        if not t:
+            log(f"treasure: no {tab}")
+            return close_popups(b)
+        b.click(t["x"], t["y"], wait=1.5)
+    js = lambda what: b.p.call("Runtime.evaluate", expression=TREASURE_JS % json.dumps(what),
+                               returnByValue=True)["result"].get("value")
+    looked, bought = 0, []
+    for _ in range(12):
+        shops = js("list") or []
+        new = [s for s in shops if s["id"] not in seen]
+        if not new:
+            break
+        s = next((s for s in new if s["seen"]), None)
+        if not s:                       # below the view: drag the list up a cell or so
+            import tools
+            tools.drag(b, (800, 650), (800, 450))
+            time.sleep(1.0)
+            if not any(x["seen"] for x in (js("list") or []) if x["id"] not in seen):
+                break
+            continue
+        if "TreasureMapShopPanel" not in press(b, {"x": s["xy"][0], "y": s["xy"][1]}, wait=2.5):
+            log(f"treasure: shop {s['id']} did not open")
+            break
+        looked += 1
+        items = js("shop") or []
+        log(f"treasure: shop {s['id']}: " + ", ".join(f"{i['name']} {i['off'] or '原价'} {i['price']}" for i in items))
+        for item in items:
+            if not treasure_wanted(item, owned):
+                continue
+            if "prefabItemNumSelect" not in press(b, {"x": item["xy"][0], "y": item["xy"][1]}, wait=1.5):
+                continue
+            buy = find(b, "win", path="prefabItemNumSelect/New Node/buyButton")
+            # the dialog's total must be the item's price: one piece, no surprise
+            if buy and buy["text"].replace("购买", "").strip() == item["price"].strip():
+                b.spent += int(item["price"]) if item["price"].strip().isdigit() else 0
+                press(b, buy, wait=2.0)
+                bought.append(f"{item['name']} {item['off']} {item['price']}钻")
+            close_popups_until(b, "TreasureMapShopPanel")
+        seen[s["id"]] = s["end"]
+        json.dump(seen, open(TREASURE_FILE, "w"))
+        close_popups_until(b, "TreasureMapMsgListPanel")
+    log(f"treasure: looked through {looked} new shops, bought {bought or 'nothing'}")
     close_popups(b)
 
 
@@ -1477,6 +1657,10 @@ def close_popups_until(b, name):
         w = wins(b)
         if not w or w[-1] == name:
             return
+        if w[-1] == "PropDetailPanelNew":   # an item's details (a score chest not reached or taken): no close of its own,
+            b.click(800, 760, wait=0.2)     # the window's CLOSE below would shut the panel under it; a tap anywhere goes
+            wait_change(b, w, 1.5)
+            continue
         win = buttons(b, "win")
         # a named close first: BLOCK may be the backdrop of a window below (rewardOutPanel over BagPanel sat there for
         # four tries until close_popups pressed its closeNode)
@@ -1851,14 +2035,26 @@ HQ_LEVEL_JS = """(() => {
 })()"""
 HQ_EVERY = 3600       # the bubble stays up while nothing can be researched
 GOLD_TECH = "310000"  # 金矿合成等级上限
+HQ_CORE = "330000"    # 作战指挥所 itself: the 单位等级 techs (BAG_PICK) cannot go past its level
 _hq_last = 0.0
+
+
+def hq_research(b, t):
+    """Open tech t of the open 指挥所 panel and press its 研究科技 when no diamonds are asked. True when pressed."""
+    b.click(t["x"], t["y"], wait=1.0)
+    go = find(b, "win", name="btnResearch")
+    if go and go["text"].strip() == "研究科技" and not PAID_TEXT.search(tips(b)):
+        press(b, go, wait=1.5)
+        return True
+    return False
 
 
 def hq_tech(b):
     """作战指挥所's bubble: some tech in it (合成上限, 单位等级, 建造等级) may be researchable. Each one is opened and
     researched with 研究科技, paid with gold and blueprints. 立即研究 costs diamonds and is never pressed; a tech
-    short of blueprints shows 获取道具 instead and is skipped. 金矿合成上限 goes first: while it is short of blueprints the
-    others wait."""
+    short of blueprints shows 获取道具 instead and is skipped. 金矿合成上限 goes first (the player's order: the top
+    building level first, then the rest, 单位等级 among them for more merges); a tech it cannot take does not hold the
+    others back."""
     import tools
     global _hq_last
     if not map_button(b, "BtnHeadquarters") or time.time() - _hq_last < HQ_EVERY:
@@ -1878,17 +2074,11 @@ def hq_tech(b):
             break
         time.sleep(0.5)
     gold = next((i for i in read(b)["buttons"] if i["name"] == "ItemBtn" and f"/{GOLD_TECH}/" in i["path"]), None)
-    saving = False
-    if gold and gold["on"]:     # 金矿合成上限 first: short of blueprints, the others wait so theirs go to it
-        b.click(gold["x"], gold["y"], wait=1.0)
-        go = find(b, "win", name="btnResearch")
-        if go and go["text"].strip() == "研究科技" and not PAID_TEXT.search(tips(b)):
-            press(b, go, wait=1.5)
+    if gold and gold["on"]:     # 金矿合成上限 first
+        if hq_research(b, gold):
             done.append(GOLD_TECH)
-        else:
-            saving = "获取道具" in tips(b)
         close_popups_until(b, "HeadquartersPanelOld")
-    for _ in range(0 if saving else 40):
+    for _ in range(40):
         items = [i for i in read(b)["buttons"] if i["name"] == "ItemBtn" and i["layer"] == "PopLayer" and i["red"]
                  and i["path"] not in tried]       # paths come shortened: the panel name is not in them
         if not items or "HeadquartersPanelOld" not in wins(b):
@@ -1904,17 +2094,14 @@ def hq_tech(b):
             t = next((i for i in read(b)["buttons"] if i["path"] == t["path"]), t)
         if not t["on"]:
             continue
-        b.click(t["x"], t["y"], wait=1.0)
-        go = find(b, "win", name="btnResearch")
-        if go and go["text"].strip() == "研究科技" and not PAID_TEXT.search(tips(b)):
-            press(b, go, wait=1.5)
+        if hq_research(b, t):
             done.append(t["path"].split("/")[-3])
             tried.clear()
         close_popups_until(b, "HeadquartersPanelOld")
     lv = b.p.call("Runtime.evaluate", expression=HQ_LEVEL_JS, returnByValue=True)["result"].get("value") or {}
-    unit_tech.update({k: v for k, v in lv.items() if k in BAG_PICK})
+    unit_tech.update({k: v for k, v in lv.items() if k in BAG_PICK or k == HQ_CORE})
     json.dump(unit_tech, open(UNIT_TECH_FILE, "w"))
-    log(f"hq tech: researched {done}{', saving blueprints for 金矿合成' if saving else ''}, unit tech {unit_tech}")
+    log(f"hq tech: researched {done}, unit tech {unit_tech}")
     close_popups(b)
 
 
@@ -2533,21 +2720,3 @@ DROID_JS = """(() => {
   let D = null; for (const n of ['GameData', 'DataCenter', 'DATA']) { try { const x = __require(n); if (x.DATA) { D = x.DATA; break; } } catch (e) {} }
   return D ? D.getLocalTime() - D.UserData._systemZeroTime : null;
 })()"""
-
-
-def goto_tile(b, x, y):
-    """Centre the world map on X:x Y:y through the coordinate box under the minimap. True when it shows there."""
-    to_world(b)
-    s = next((i for i in read(b)["buttons"] if i["name"] == "sousuo" and i["on"]), None)
-    if not s:
-        return False
-    b.click(s["x"], s["y"], wait=1.5)
-    js = """(() => { const es = cc.find('UICanvas').getComponentsInChildren(cc.EditBox).filter(e => e.node.activeInHierarchy);
-      for (const [n, v] of [['xEditBox', '%d'], ['yEditBox', '%d']]) { const e = es.find(e => e.node.name === n); if (!e) return false;
-        e.string = v; cc.Component.EventHandler.emitEvents(e.editingDidEnded, e); } return true; })()""" % (x, y)
-    go = find(b, "win", text="前往")
-    if not go or not b.p.call("Runtime.evaluate", expression=js, returnByValue=True)["result"].get("value"):
-        close_popups(b)
-        return False
-    b.click(go["x"], go["y"], wait=3.0)
-    return any(i["name"] == "sousuo" and i["text"].endswith(f"X:{x} Y:{y}") for i in read(b)["buttons"])
