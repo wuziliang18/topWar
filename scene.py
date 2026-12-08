@@ -368,8 +368,8 @@ def panel_claim(b, max_steps=40):
                 claimed += 1
             close_popups_until(b, s["wins"][-1])
             continue
-        boxes = [i for i in win if i["name"] == "box" and (i["path"], i["x"], i["y"], i["text"]) not in dead]
-        if boxes:       # score chests (新手锦标赛): no red dot, a tap claims one that is reached, else shows its contents
+        boxes = [i for i in win if i["name"] in ("box", "boxNode") and (i["path"], i["x"], i["y"], i["text"]) not in dead]
+        if boxes:       # score chests (新手锦标赛, 联盟对决): no red dot, a tap claims one that is reached, else shows its contents
             i = boxes[0]
             dead.add((i["path"], i["x"], i["y"], i["text"]))
             after = press(b, i, wait=1.0)
@@ -595,16 +595,19 @@ def alliance_donate(b):
     close_popups(b)
 
 
-RALLY_EVERY = 1800
+RALLY_EVERY = 600
 _rally_last = 0.0
+_auto_join_on = None        # 自动加入 as last read; the panel is opened only to change it or to read its time again
 _auto_join_until = 0.0      # when 自动加入 runs out, read off its 剩余时间: gather keeps a queue free for rallies till then
 
 
 def auto_rally(b):
-    """集结 → 自动加入, the game's own auto-join (free, 8 h a time; 战锤 and 难民营 give 队员奖励): switched on again with
-    开启 once its 剩余时间 reads 未开启. The ticked types are kept as the player left them."""
-    global _rally_last, _auto_join_until
+    """集结 → 自动加入, the game's own auto-join (free, 8 h a time; 战锤 and 难民营 give 队员奖励 and
+    对决 points): kept on beside hunting, a join takes one soldier and a free queue. The ticked types are kept as the player left them."""
+    global _rally_last, _auto_join_until, _auto_join_on
     if time.time() - _rally_last < RALLY_EVERY:
+        return
+    if _auto_join_on and time.time() < _auto_join_until:
         return
     _rally_last = time.time()
     a = find(b, "hud", name="btnAlliance")
@@ -616,12 +619,14 @@ def auto_rally(b):
     j = find(b, "win", name="Btn_join")
     if not j or "AutoAssemlbyPanel" not in press(b, j, wait=1.5):
         return close_popups(b)
-    if "剩余时间： 未开启" in tips(b):
+    off = "剩余时间： 未开启" in tips(b)
+    if off:
         press(b, find(b, "win", name="btnSave"), wait=1.5)
         left = re.search(r"剩余时间： (\S+)", tips(b))
         log(f"rally: 自动加入 switched on, {left.group(1) if left else '?'} left")
     left = re.search(r"剩余时间： (\d+):(\d+):(\d+)", tips(b))
     _auto_join_until = time.time() + (int(left[1]) * 3600 + int(left[2]) * 60 + int(left[3]) if left else 0)
+    _auto_join_on = bool(left)
     x = find(b, "win", name="close", path="AutoAssemlbyPanel/close")
     if x:       # its 关闭 (btnClose) switches 自动加入 off: close_popups would press that one
         press(b, x, wait=1.0)
@@ -1051,6 +1056,9 @@ def hunt(b):
         return
     if _radar_waiting:      # a radar 攻击 task gets the next free queue first, as in gather
         return log("hunt: a radar task waits for a march queue, not sending")
+    t = b.p.call("Runtime.evaluate", expression=DROID_JS, returnByValue=True)["result"].get("value")
+    if t is not None and 0 <= t <= 2400:    # droid's rally window: its queue is kept free
+        return log("hunt: 联盟机甲 time, queues kept for its rally")
     # the game's own 自动打野 spends the same 体力 on the same monsters: while its time lasts the 体力 is its own,
     # and once 体力 is back a stopped queue is sent out again (the player set it up, whatever 设置 says)
     auto = b.p.call("Runtime.evaluate", expression=AUTO_HUNT_JS, returnByValue=True)["result"].get("value")
@@ -1842,13 +1850,15 @@ HQ_LEVEL_JS = """(() => {
   return out;
 })()"""
 HQ_EVERY = 3600       # the bubble stays up while nothing can be researched
+GOLD_TECH = "310000"  # 金矿合成等级上限
 _hq_last = 0.0
 
 
 def hq_tech(b):
     """作战指挥所's bubble: some tech in it (合成上限, 单位等级, 建造等级) may be researchable. Each one is opened and
     researched with 研究科技, paid with gold and blueprints. 立即研究 costs diamonds and is never pressed; a tech
-    short of blueprints shows 获取道具 instead and is skipped."""
+    short of blueprints shows 获取道具 instead and is skipped. 金矿合成上限 goes first: while it is short of blueprints the
+    others wait."""
     import tools
     global _hq_last
     if not map_button(b, "BtnHeadquarters") or time.time() - _hq_last < HQ_EVERY:
@@ -1867,7 +1877,18 @@ def hq_tech(b):
         if any(i["name"] == "ItemBtn" for i in read(b)["buttons"]):
             break
         time.sleep(0.5)
-    for _ in range(40):
+    gold = next((i for i in read(b)["buttons"] if i["name"] == "ItemBtn" and f"/{GOLD_TECH}/" in i["path"]), None)
+    saving = False
+    if gold and gold["on"]:     # 金矿合成上限 first: short of blueprints, the others wait so theirs go to it
+        b.click(gold["x"], gold["y"], wait=1.0)
+        go = find(b, "win", name="btnResearch")
+        if go and go["text"].strip() == "研究科技" and not PAID_TEXT.search(tips(b)):
+            press(b, go, wait=1.5)
+            done.append(GOLD_TECH)
+        else:
+            saving = "获取道具" in tips(b)
+        close_popups_until(b, "HeadquartersPanelOld")
+    for _ in range(0 if saving else 40):
         items = [i for i in read(b)["buttons"] if i["name"] == "ItemBtn" and i["layer"] == "PopLayer" and i["red"]
                  and i["path"] not in tried]       # paths come shortened: the panel name is not in them
         if not items or "HeadquartersPanelOld" not in wins(b):
@@ -1893,7 +1914,7 @@ def hq_tech(b):
     lv = b.p.call("Runtime.evaluate", expression=HQ_LEVEL_JS, returnByValue=True)["result"].get("value") or {}
     unit_tech.update({k: v for k, v in lv.items() if k in BAG_PICK})
     json.dump(unit_tech, open(UNIT_TECH_FILE, "w"))
-    log(f"hq tech: researched {done}, unit tech {unit_tech}")
+    log(f"hq tech: researched {done}{', saving blueprints for 金矿合成' if saving else ''}, unit tech {unit_tech}")
     close_popups(b)
 
 
@@ -2507,14 +2528,11 @@ def tips(b):
     return b.p.call("Runtime.evaluate", expression=TIPS_JS, returnByValue=True)["result"].get("value") or ""
 
 
-DROID = (408, 406)          # 联盟机甲 of Avvengers: X, Y on the world map (联盟公告)
 DROID_JS = """(() => {
   // seconds since the game's daily reset (the droid comes 10 min after it, every third day, for 30 min)
   let D = null; for (const n of ['GameData', 'DataCenter', 'DATA']) { try { const x = __require(n); if (x.DATA) { D = x.DATA; break; } } catch (e) {} }
   return D ? D.getLocalTime() - D.UserData._systemZeroTime : null;
 })()"""
-_droid_last = 0.0
-_droid_logged = set()
 
 
 def goto_tile(b, x, y):
@@ -2533,40 +2551,3 @@ def goto_tile(b, x, y):
         return False
     b.click(go["x"], go["y"], wait=3.0)
     return any(i["name"] == "sousuo" and i["text"].endswith(f"X:{x} Y:{y}") for i in read(b)["buttons"])
-
-
-def droid(b):
-    """联盟机甲: from 10 to 40 minutes after the daily reset, tap it at DROID and start a rally on it (集结, 一键上阵, 出征);
-    attacks cost no 体力. Members' rallies on it come as the usual 加入 bubble (join_rally). Up to an hour after,
-    the crate it leaves is tapped and logged (no claim yet). Every new screen is logged once as a sample: the droid's windows have
-    not been seen yet, so anything unexpected is closed, not pressed."""
-    global _droid_last
-    t = b.p.call("Runtime.evaluate", expression=DROID_JS, returnByValue=True)["result"].get("value")
-    if t is None or not 540 <= t <= 4200 or time.time() - _droid_last < 180:
-        return
-    _droid_last = time.time()
-    if not goto_tile(b, *DROID) or march_full(b) is True:     # the queue label reads on the world map only
-        close_popups(b)
-        return
-    b.click(800, 410, wait=1.5)
-    def sample(tag):
-        s = read(b)
-        key = (tag, tuple(s["wins"]), tuple(sorted(i["text"] for i in s["buttons"] if i["on"] and i["text"])))
-        if key not in _droid_logged:
-            _droid_logged.add(key)
-            log(f"droid: sample {tag} wins={s['wins']} tips={tips(b)[:200]!r} "
-                f"buttons={[(i['name'], i['text'][:12]) for i in s['buttons'] if i['on'] and i['text']][:25]}")
-        return s
-    s = sample("tap")
-    rally = next((i for i in s["buttons"] if i["on"] and i["text"].strip() in ("集结", "发起集结")), None)
-    if rally and safe(rally) and t <= 2400:
-        after = press(b, rally, wait=1.5)
-        sample("rally")
-        if "NBattleMain" not in after:     # a rally-time choice first: its first option is the shortest wait
-            opt = next((i for i in buttons(b, "win") if re.search(r"\d+\s*分钟", i["text"])), None)
-            ok = opt and safe(opt) and press(b, opt, wait=1.5)
-            if ok:
-                sample("rally time")
-        if "NBattleMain" in wins(b):
-            log(f"droid: rally sent {send_march(b)}")
-    close_popups(b)

@@ -278,8 +278,6 @@ class Bot:
         s = scene.read(self)
         if scene.on_home_island(s) and scene.join_rally(self, [i for i in s["buttons"] if i["on"]]):
             scene.close_popups(self)
-        if scene.on_home_island(s):
-            scene.droid(self)           # only in its half hour after the daily reset
 
     def check(self):
         paused = self.browser_paused()
@@ -379,7 +377,7 @@ class Bot:
         self.step_times, t0 = [], time.time()
         # first thing after a start, then hourly; one more step's time past the budget for the closing train_all
         self.run_step("expand", self.expand, seconds=tools.EXPAND_BUDGET + STEP_SECONDS)
-        for name, fn in (("collect", scene.collect), ("tasks", scene.claim_tasks), ("bounty", scene.bounty), ("rally", scene.auto_rally), ("droid", scene.droid), ("radar", scene.radar), ("gather", scene.gather), ("hunt", scene.hunt), ("truck", scene.truck), ("mine", scene.mine_cave), ("adventure", scene.adventure), ("rts", scene.rts_farm),
+        for name, fn in (("collect", scene.collect), ("tasks", scene.claim_tasks), ("bounty", scene.bounty), ("rally", scene.auto_rally), ("radar", scene.radar), ("gather", scene.gather), ("hunt", scene.hunt), ("truck", scene.truck), ("mine", scene.mine_cave), ("adventure", scene.adventure), ("rts", scene.rts_farm),
                          ("red dots", scene.red_dot_sweep), ("hero recruit", scene.hero_recruit), ("hero upstar", scene.hero_upstar), ("talent", scene.talent),
                          ("alliance", scene.alliance), ("donate", scene.alliance_donate), ("build donate", scene.alliance_build_donate), ("mail", scene.mail),
                          ("bag", scene.use_bag_items),      # after alliance gifts and mail, which fill the bag

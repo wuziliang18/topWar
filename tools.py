@@ -180,19 +180,19 @@ def train_all(b, presses=4):
         fs = buildings(b, kind)
         top = max((i["level"] for i in fs), default=0)
         cap = merge_cap(b, kind)
-        if cap and top < cap and len(fs) >= 2 and not all(i["idle"] for i in fs):    # all idle: the merge above failed
+        if (not cap or top < cap) and len(fs) >= 2:
             # a training factory cannot merge, and the batches end one by one: training each as it comes free
-            # keeps a pair from ever being idle together. Let them all run out, merge, then train again
+            # keeps a pair from ever being idle together. Below the 合成 cap (or with the cap unread) nothing trains:
+            # let them all run out, merge up, then train
             log(f"tools: train {kind}: held, lv{top} can merge up to lv{cap}")
             continue
         idle = [i for i in fs if i["idle"] and i["level"] == top]
         if not idle:
             continue
-        count = Counter(i["level"] for i in fs)
-        # 批量训练 fills every idle queue, lower ones too: an idle pair under the best level would then train
-        # instead of merging, so with one around each best-level factory is trained by hand
-        pair_waiting = any(i["idle"] and i["level"] < top and count[i["level"]] >= 2 for i in fs)
-        if not pair_waiting and quick_train(b, kind, top):
+        # 批量训练 fills every idle queue, lower ones too: a lower one would train instead of merging (or train
+        # units that never find a partner), so with one idle each best-level factory is trained by hand
+        lower_idle = any(i["idle"] and i["level"] < top for i in fs)
+        if not lower_idle and quick_train(b, kind, top):
             made += len(idle)
             continue
         for f in idle:
@@ -940,24 +940,15 @@ def expand(b, budget=EXPAND_BUDGET):
     1. troops merge first, in the 车库/船坞/机场
     2. 金矿 up to its best level and at least its minimum, factories up to their minimum on their best level and the
        lower ones deleted: upgrade_kind
-    3. an 8-into-1 金矿 while the ground has room: plan_growth
-    4. tidy the island, then train every kind (unless 自动造兵 is off)
+    3. train every kind (unless 自动造兵 is off)
+    Extra 金矿 on free ground (plan_growth) and the island tidy (arrange) are left to the page's buttons: the player
+    lays the island out by hand.
     Gold only."""
     end = time.time() + budget
     scene.store_merge(b)
     for kind in UPGRADE:
         if time.time() < end:
             upgrade_kind(b, kind, end)
-    counts = {k: len(buildings(b, k)) for k in UPGRADE}
-    plans = plan_growth(Island(b), counts)
-    log(f"tools: expand counts {counts}, plan {plans}")
-    for kind, why in plans:            # next hour's merge pairs it up
-        if time.time() > end:
-            break
-        build_kind(b, kind)
-        log(f"tools: expand 8合1 {kind} ({why}): now {len(buildings(b, kind))}")
-    if time.time() < end:
-        arrange(b)                      # new buildings land wherever the game puts them
     b.train_all()                       # skipped while 自动造兵 is off in the page
 
 
@@ -1208,10 +1199,18 @@ def move_unit(b, uid, pos):
             return True
         dst = evaluate(b, f"({TILE_JS})([{pos}])")[0]
         grab = clear_point(b, i)
-        if grab and bot.on_map(*grab) and bot.on_map(*dst) and 60 < dst[0] < 1450 and 100 < dst[1] < 780:
-            drag(b, grab, (dst[0] + grab[0] - int(i["x"]), dst[1] + grab[1] - int(i["y"])))
-            time.sleep(0.6)
-            now = next((j for j in all_buildings(b) if j["id"] == uid), None)
+        inside = lambda q: 60 < q[0] < 1450 and 100 < q[1] < 780     # clear of the HUD's side columns too
+        if grab and bot.on_map(*grab) and bot.on_map(*dst) and inside(grab) and inside(dst):
+            for tap in (False, True):   # a decoration moves only once a tap has selected it
+                if tap:
+                    b.click(*grab, wait=0.8)
+                drag(b, grab, (dst[0] + grab[0] - int(i["x"]), dst[1] + grab[1] - int(i["y"])))
+                time.sleep(0.6)
+                now = next((j for j in all_buildings(b) if j["id"] == uid), None)
+                if not now or now["pos"] != i["pos"]:
+                    break
+            if tap:
+                b.close_popups()
             return bool(now and now["pos"] == pos)
         mx, my = (i["x"] + dst[0]) / 2, (i["y"] + dst[1]) / 2
         if not scene.drag_map(b, max(-500, min(500, 800 - mx)), max(-280, min(280, 430 - my))):
@@ -1326,6 +1325,7 @@ def run_moves(b, targets, keep_off, what):
             b.check()
             if not move_unit(b, uid, pos):
                 fixed.add(uid)
+                b.close_popups()
                 break
         else:
             break
