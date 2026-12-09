@@ -829,6 +829,58 @@ def march_refused(b):
     return False
 
 
+# heroes for a march, slot by slot; a name not in the picker (out on a march or a dig) is skipped. 琪琪: 体力 -2 and
+# attack +40% on 黑暗军团. 夜莺, 石太郎: 采集速度. MINE_KEEP are kept off 次元矿洞 digs so they are home for these.
+GATHER_HEROES = ("夜莺", "石太郎")
+HUNT_HEROES = ("琪琪",)
+MINE_KEEP = GATHER_HEROES + HUNT_HEROES
+HERO_PICK_JS = r"""((names) => {
+  // the 英雄列表 picker a NBattleMain hero slot opens: the first of names it lists, scrolled into view, and where to
+  // tap it; cur when it is that slot's hero already
+  let dlg = null;
+  const w = n => { if (!dlg && n.name === 'HeroSelectMarchPopup' && n.activeInHierarchy) dlg = n; else n.children.forEach(w); };
+  w(cc.find('UICanvas'));
+  if (!dlg) return null;
+  const items = [], walk = n => { if (n.name === 'item' && n.parent && n.parent.name === 'nodeItemContent') items.push(n); n.children.forEach(walk); };
+  walk(dlg);
+  const nameOf = n => (n.getComponentsInChildren(cc.Label).find(l => l.node.name === 'name' && l.string && !/^\d+$/.test(l.string) && l.string !== '当前选择') || {}).string || '';
+  const listed = items.map(nameOf), name = names.find(x => listed.indexOf(x) >= 0);
+  if (!name) return {listed};
+  const n = items[listed.indexOf(name)];
+  const cur = n.getComponentsInChildren(cc.Label).some(l => l.string === '当前选择' && l.node.activeInHierarchy);
+  const sv = dlg.getComponentInChildren(cc.ScrollView), view = sv.content.parent;
+  const ny = sv.content.convertToNodeSpaceAR(n.convertToWorldSpaceAR(cc.v2(0, 0))).y;
+  sv.scrollToOffset(cc.v2(0, Math.max(0, Math.min(sv.getMaxScrollOffset().y, -ny - view.height / 2))), 0);
+  const r = cc.game.canvas.getBoundingClientRect(), d = cc.view.getDesignResolutionSize();
+  const cam = cc.Camera.findCamera(n), cw = cam.node.convertToWorldSpaceAR(cc.v2(0, 0)), p = n.convertToWorldSpaceAR(cc.v2(0, 0));
+  const k = cam.zoomRatio * r.height / d.height;
+  return {name, cur, x: Math.round(r.left + r.width / 2 + (p.x - cw.x) * k), y: Math.round(r.top + r.height / 2 - (p.y - cw.y) * k)};
+})"""
+
+
+def pick_heroes(b, names):
+    """Put names into the open NBattleMain's hero slots, the first one listed in slot 1, the next in slot 2; a slot
+    with none of them listed keeps its hero. Picking a hero that sits in the other slot swaps the two."""
+    slot, got = 0, []
+    for k, name in enumerate(names):
+        heads = [i for i in buttons(b, "win") if i["name"] == "TroopsHeadItem" and "Herobgnode" in i["path"]]
+        if slot >= len(heads):
+            break
+        b.click(heads[slot]["x"], heads[slot]["y"], wait=1.5)
+        r = b.p.call("Runtime.evaluate", expression=f"{HERO_PICK_JS}({json.dumps(list(names[k:k + 1]))})",
+                     returnByValue=True)["result"].get("value")
+        if not r or "name" not in r:
+            close_popups_until(b, "NBattleMain")
+            continue
+        if r["cur"]:
+            close_popups_until(b, "NBattleMain")
+        else:
+            b.click(r["x"], r["y"], wait=1.5)
+        got.append(name)
+        slot += 1
+    return got
+
+
 def send_march(b, wait=2.0):
     """一键上阵, then 出征 on the open NBattleMain. True when the march left: the panel closed and the game did not offer
     AddMarchUINode."""
@@ -855,8 +907,8 @@ def open_search(b, toggle, text):
 
 GATHER_EVERY = 1800
 _radar_waiting = False      # a radar 攻击 task found every queue out: gather leaves the next free queue to it
-# a card of the 资源田 tab, not a button in the scene. Only 金矿: besides gold it may drop 金矿设计图, which 金矿合成等级上限
-# (310000) is researched with; 油田 (804, 534) and 农田 (941, 534) give resources only
+# a card of the 资源田 tab, not a button in the scene. Only 金矿: besides gold it may drop 金矿设计图 (raises the level new
+# 金矿 are built at); 油田 (804, 534) and 农田 (941, 534) give resources only
 GATHER_FIELD = (667, 534, "金矿")
 _gather_last = 0.0
 
@@ -914,8 +966,9 @@ def gather_one(b, x, y, kind):
         log(f"gather: {kind} march panel did not open ({tips(b)[:60]})")
         close_popups(b)
         return False
+    heroes = pick_heroes(b, GATHER_HEROES)
     went = send_march(b)
-    log(f"gather: {kind} {'sent' if went else 'not sent'}")
+    log(f"gather: {kind} {'sent' if went else 'not sent'} with {heroes}")
     return went
 
 
@@ -1011,6 +1064,7 @@ def clear_lineup(b):
 def hunt_march(b):
     """出征 on the open NBattleMain for a hunt, with top_lineup. No march when the game says 毫无胜算 or our total is under 90%
     of the enemy's (6 top units at 5.66M beat a 5.7M lv37). True when sent, 'weak' when held back, False otherwise."""
+    pick_heroes(b, HUNT_HEROES)       # first: the heroes set how many units the march takes
     st = top_lineup(b)
     mine, foe = sum(u["p"] for u in st.get("mine", [])), sum(u["p"] for u in st.get("foe", []))
     if mine < 0.9 * foe or "毫无胜算" in st.get("tip", ""):
@@ -1110,8 +1164,9 @@ HUNT_TYPES = ("黑暗陆军", "黑暗海军", "黑暗空军")     # the player's
 
 
 def hunt_types():
-    """黑暗陆军 first while any 单位等级 tech (陆、海、空) is under 作战指挥所's level: its drops level the units up. Once all
-    three stand at it, 黑暗海军 first (merging); 黑暗空军 is last either way."""
+    """The player's rule, by the drops: while any 单位等级 tech (陆、海、空) is under 作战指挥所's level, 黑暗陆军 first
+    (its 单位升级图纸 raise the units' 合成等级). Once all three stand at it, 黑暗海军 first (金矿升级图纸 for 金矿合成上限,
+    and the factories' 升级图纸). 黑暗空军 (设计图: 建造等级) is last either way; every kind is the fallback of the one before."""
     lv = [unit_tech.get(k) for k in BAG_PICK]
     core = unit_tech.get(HQ_CORE)
     if core and all(v is not None and v >= core for v in lv):
@@ -2131,9 +2186,21 @@ MINE_READY_JS = """(() => {
 })()"""
 
 
+MINE_KEEP_JS = """((names) => {
+  // 自动布阵 takes the lowest heroes that meet the 派遣条件 from the open dig's _heroList: mark names unusable there
+  // (this panel's own list, nothing is sent) so it picks others
+  const C = cc.js._registeredClassNames['MineCaveHomeMineDetailPanel'], L = __require('LocalManager').LOCAL;
+  const c = C && cc.director.getScene().getComponentsInChildren(C).find(x => x.node.activeInHierarchy);
+  if (!c) return 0;
+  const off = (c._heroList || []).filter(h => names.indexOf(L.getText(h.heroData._name)) >= 0);
+  off.forEach(h => { h.isCanUse = false; });
+  return off.length;
+})"""
+
+
 def mine_cave(b):
     """次元矿洞 (BtnDimNode in the base): claim finished digs (btnReceive), then send heroes to every slot that shows
-    点击开采: 自动布阵 → 派遣, while a gather queue is free and digs are left today. Free. 探测 (btnfresh) costs
+    点击开采: 自动布阵 → 派遣, while one of the cave's own dig queues (not march queues) is free and digs are left today. Free. 探测 (btnfresh) costs
     勋章 once its free tries are gone and is never pressed."""
     global _mine_last
     if time.time() - _mine_last < MINE_EVERY:
@@ -2171,6 +2238,7 @@ def mine_cave(b):
             break
         auto, go = find(b, "win", name="ButtonUp", text="自动布阵"), find(b, "win", name="Buttonsend", text="派遣")
         if auto:
+            b.p.call("Runtime.evaluate", expression=f"{MINE_KEEP_JS}({json.dumps(list(MINE_KEEP))})")
             press(b, auto, wait=1.2)
         if not b.p.call("Runtime.evaluate", expression=MINE_READY_JS, returnByValue=True)["result"].get("value"):
             log(f"mine: slot {k} needs heroes we have free ({tips(b)[-60:]})")      # e.g. SSR 0/2: ours are digging
@@ -2183,7 +2251,35 @@ def mine_cave(b):
             break
         sent += 1
     log(f"mine: claimed {claimed}, sent {sent}, queues/digs {v and v['nums']}")
+    mine_science(b)
     close_popups(b)
+
+
+MINE_SCIENCE_JS = """(() => {
+  // 次元科技's bottom card: 本次消耗经验值 cur/next of the tech the game has selected
+  const t = cc.find('UICanvas').getComponentsInChildren(cc.Label).find(l => l.node.activeInHierarchy && l.string === '本次消耗经验值：');
+  if (!t) return null;
+  const v = {}; t.node.parent.getComponentsInChildren(cc.Label).forEach(l => { v[l.node.name] = l.string; });
+  return {cur: Number(v.cur), next: Number(v.next)};
+})()"""
+
+
+def mine_science(b):
+    """次元科技 from the open MineCaveHomePanel: 研究科技 on the tech the game selects (the next one along the tree) while
+    the 矿洞经验 covers its cost. Paid with that 经验 only."""
+    sci = find(b, "win", name="btnScience")
+    if not sci or "MineCaveSciencePanel" not in press(b, sci, wait=2.0):
+        return
+    done = 0
+    for _ in range(5):
+        c = b.p.call("Runtime.evaluate", expression=MINE_SCIENCE_JS, returnByValue=True)["result"].get("value")
+        go = find(b, "win", name="btnGo", text="研究科技")
+        if not c or not go or not c["next"] or c["cur"] < c["next"]:
+            break
+        press(b, go, wait=1.5)
+        close_popups_until(b, "MineCaveSciencePanel")
+        done += 1
+    log(f"mine: 次元科技 researched {done}, 经验 {c and c['cur']}/{c and c['next']}")
 
 
 HERO_SKILL_EVERY = 3600

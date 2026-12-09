@@ -146,12 +146,19 @@ BUTTON_JS = r"""
   panel.style.cssText = 'display:none;position:absolute;top:34px;left:0;background:#fff;border-radius:10px;' +
     'box-shadow:0 4px 16px rgba(0,0,0,.25);padding:10px;flex-direction:column;gap:8px;font:bold 13px sans-serif;' +
     'color:#333;white-space:nowrap';
-  setBtn.onclick = () => { panel.style.display = panel.style.display === 'none' ? 'flex' : 'none'; };
+  // each input reads the stored value again when the panel opens: the bot or a script may have changed it since
+  const refresh = [];
+  setBtn.onclick = () => {
+    const open = panel.style.display === 'none';
+    if (open) refresh.forEach(f => f());
+    panel.style.display = open ? 'flex' : 'none';
+  };
   const save = (k, v) => { const c = cfgOf(); c[k] = v; localStorage.twbot_cfg = JSON.stringify(c); };
   for (const [k, text, def] of __CFG_SWITCHES__) {
     const row = document.createElement('label');
     const box = document.createElement('input');
-    box.type = 'checkbox'; box.checked = cfgOf()[k] ?? def;
+    box.type = 'checkbox';
+    refresh.push(() => { box.checked = cfgOf()[k] ?? def; });
     box.onchange = () => save(k, box.checked);
     row.appendChild(box); row.appendChild(document.createTextNode(' ' + text));
     panel.appendChild(row);
@@ -161,7 +168,7 @@ BUTTON_JS = r"""
     row.style.cssText = 'display:flex;gap:6px;align-items:center;justify-content:space-between';
     const n = document.createElement('input');
     n.type = 'number'; n.min = min; n.max = max; n.style.cssText = 'width:52px';
-    n.value = cfgOf()[k] ?? def;
+    refresh.push(() => { n.value = cfgOf()[k] ?? def; });
     n.onchange = () => { const v = parseInt(n.value, 10); if (v >= min && v <= max) save(k, v); else n.value = cfgOf()[k] ?? def; };
     row.appendChild(document.createTextNode(text)); row.appendChild(n);
     panel.appendChild(row);
