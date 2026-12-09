@@ -411,7 +411,6 @@ def merge_kind(b, kind, only=None, limit=60):
     if cap is not None and any(i["level"] > cap for i in buildings(b, kind)):
         cap = None                      # a unit above the cap exists: tech went up since it was recorded
     capped, merged, failed, fails, covered = set(), 0, set(), {}, set()
-    tech = merge_cap(b, kind)       # factories below their 合成 tech merge up first and are built back afterwards
 
     def allowed(lv):
         return lv not in capped and (cap is None or lv < cap or (lv == cap and not probed))
@@ -422,14 +421,8 @@ def merge_kind(b, kind, only=None, limit=60):
         everything = buildings(b, kind)
         items = [i for i in everything if only is None or i["id"] in only]
         mid = centre(everything)
-        count = Counter(i["level"] for i in everything)
-        top = max(count, default=0)
         plan = []
         for lv in sorted(filter(allowed, {i["level"] for i in items}), reverse=True):   # highest level first
-            # at their 合成 tech cap, factories merge their best level only when their minimum or more come out on
-            # the next one; below it they merge up, and expand builds the count back
-            if kind in TRAINS and lv == top and count[lv] < 2 * setting(b, kind) and not (tech and lv < tech):
-                continue
             # units under a building's buttons cannot be dragged: leave them out
             plan = plan_pairs([i for i in items if i["level"] == lv and i["id"] not in covered
                                and free(kind, i)], failed, mid)
@@ -954,16 +947,23 @@ def upgrade_kind(b, kind, end):
     log(f"tools: upgrade {kind}: {sorted(Counter(i['level'] for i in buildings(b, kind)).items())}")
 
 
+MERGE_REFILL_BUDGET = 300   # seconds 一键合并 may spend building factories back; expand finishes what is left
+
+
 def merge_down(b):
-    """Merge every pair of each building kind up to its tech cap; expand builds 金矿 and the factories back to their
-    minimum."""
+    """Merge every pair of each building kind up to its tech cap. Factories are built back to their minimum on their
+    best level right away (upgrade_kind): fewer of them train fewer troops. 金矿 wait for expand."""
+    end = time.time() + MERGE_REFILL_BUDGET
     for kind in UPGRADE:
-        merge_kind(b, kind)
+        if kind in TRAINS:
+            upgrade_kind(b, kind, end)
+        else:
+            merge_kind(b, kind)
 
 
 def merge_all(b):
-    """一键合并: every building kind's pairs up to the tech cap (expand builds 金矿 and the factories back to their
-    minimum), every troop kind in its store."""
+    """一键合并: every building kind's pairs up to the tech cap (factories built back to their minimum at once,
+    金矿 by expand), every troop kind in its store."""
     merge_down(b)
     merge_troops(b, tuple(FACTORY))
 

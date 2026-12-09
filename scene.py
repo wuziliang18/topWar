@@ -913,36 +913,140 @@ GATHER_FIELD = (667, 534, "金矿")
 _gather_last = 0.0
 
 
+ENERGY_JS = """(() => {
+  // 体力 now and its cap, from the game data (any scene)
+  try { let D = null; for (const n of ['GameData', 'DataCenter', 'DATA']) { try { const x = __require(n); if (x.DATA) { D = x.DATA; break; } } catch (e) {} }
+        const e = D.UserData._energys.find(x => x._type === 1);
+        return [e.Point, e.PointMax]; } catch (e) { return null; }
+})()"""
+GATHER_CELLS_JS = """(() => {
+  // the world map's march list: screen spots of the marches whose type icon is the gathering one (img_march_common_5)
+  const r = cc.game.canvas.getBoundingClientRect(), d = cc.view.getDesignResolutionSize();
+  return cc.find('UICanvas').getComponentsInChildren('NWorldMapUIMyMarchCellComponent')
+    .filter(c => c.node.activeInHierarchy && /img_march_common_5$/.test(c._marchTypeIcon)).map(c => {
+      const n = c.node, cam = cc.Camera.findCamera(n), cw = cam.node.convertToWorldSpaceAR(cc.v2(0, 0));
+      const w = n.convertToWorldSpaceAR(cc.v2(0, 0)), k = cam.zoomRatio * r.height / d.height;
+      return [Math.round(r.left + r.width / 2 + (w.x - cw.x) * k) + 19, Math.round(r.top + r.height / 2 - (w.y - cw.y) * k) + 19];
+    });
+})()"""
+_gather_extra = False       # a march beyond 采集队数 is out gathering (idle_queue): recalled once its queue is wanted
+
+
+def energy(b):
+    """(体力, cap) or None."""
+    v = b.p.call("Runtime.evaluate", expression=ENERGY_JS, returnByValue=True)["result"].get("value")
+    return tuple(v) if v else None
+
+
+def idle_queue(b):
+    """Nothing else wants a queue: 战锤's 队员奖励次数 are used up today, no radar task waits and 体力 is short of
+    one hunt (or hunting is off)."""
+    import tools
+    if "战锤" not in _rally_used_up or _radar_waiting:
+        return False
+    e = energy(b)
+    return not b.on("hunt") or e is not None and e[0] < tools.setting(b, "hunt_keep") + HUNT_COST
+
+
+def recall_extra(b):
+    """The extra gathering march (gather's idle_queue one) comes home once its queue is wanted again: 体力 one hunt
+    short of its cap, 战锤's 队员奖励次数 back after the daily reset, or a radar task waiting. Its gathered load comes home
+    with it. Field popup → 撤回 (free)."""
+    global _gather_extra, _march_full_until
+    if not _gather_extra:
+        return
+    e = energy(b)
+    full = e is not None and e[0] >= e[1] - HUNT_COST      # nearly full: back before 体力 stops refilling
+    if not (full or "战锤" not in _rally_used_up or _radar_waiting):
+        return
+    to_world(b)
+    for x, y in b.p.call("Runtime.evaluate", expression=GATHER_CELLS_JS, returnByValue=True)["result"].get("value") or []:
+        b.click(x, y, wait=1.5)             # the camera centres on the march
+        r = b.p.call("Runtime.evaluate", expression="cc.game.canvas.getBoundingClientRect().toJSON()",
+                     returnByValue=True)["result"]["value"]
+        b.click(round(r["left"] + r["width"] / 2), round(r["top"] + r["height"] / 2), wait=1.5)
+        back = find(b, "win", name="btnFix", text="撤回")
+        if back and "采集量" in tips(b):
+            press(b, back, wait=1.5)
+            _gather_extra = False
+            _march_full_until = 0.0
+            why = "体力 nearly full" if full else "a radar task waits" if _radar_waiting else "战锤 rewards back"
+            log(f"gather: recalled the extra march ({why})")
+            break
+        close_popups(b)
+        to_world(b)
+    close_popups(b)
+
+
 def gather(b):
-    """采集 on the world map: while fewer marches are out than 设置's 采集队数 (default 2 of the 3 queues, one left for
-    the radar; at 0, still 1 once 战锤's 队员奖励次数 are used up today), send one more to a 金矿 field: 搜索 → 资源田 → the lowest level → 采集 → 一键上阵 → 出征.
-    Troops out gathering cannot merge until they come home. Gathering is not a battle; marches come home by
+    """采集 on the world map: while fewer marches are out than 设置's 采集队数, send one more to a 金矿 field: 搜索 →
+    资源田 → the lowest level → 采集 → 一键上阵 → 出征. While 自动加入 is on one queue is left for its rallies.
+    When nothing else wants a queue (idle_queue) one more goes, the rallies' one included; recall_extra calls it
+    back. Troops out gathering cannot merge until they come home. Gathering is not a battle; marches come home by
     themselves."""
     import tools
-    global _gather_last
-    # with 战锤's 队员奖励次数 used up (auto_rally) its queue goes gathering; the other is left to hunting
-    want = tools.setting(b, "gather") or (1 if "战锤" in _rally_used_up else 0)
-    if not want or time.time() - _gather_last < GATHER_EVERY or time.time() < _march_full_until:
+    global _gather_last, _gather_extra
+    recall_extra(b)
+    base = tools.setting(b, "gather")
+    if time.time() - _gather_last < GATHER_EVERY or time.time() < _march_full_until:
         return
     if _radar_waiting:      # radar 攻击 gives commander exp (3 stars), gathering only resources
         return log("gather: a radar task waits for a march queue, not sending")
+    idle = idle_queue(b)
+    want = base + 1 if idle else base
+    if not want:
+        return
     _gather_last = time.time()
     to_world(b)
+    merge_home_troops(b)
     for _ in range(want):
         out = march_out(b)
-        free = 1 if time.time() < _auto_join_until else 0      # a queue left for 自动加入's rallies (战锤)
+        # a queue left for 自动加入's rallies (战锤) while they still give rewards
+        free = 1 if time.time() < _auto_join_until and not idle else 0
         if out is None or out[0] >= min(want, out[1] - free):
             break
         if not gather_one(b, *GATHER_FIELD):
             break
+        if idle and out[0] + 1 > base:
+            _gather_extra = True
     close_popups(b)
 
 
+_march_used = None      # 行军 used at the last read
+_troops_home = True     # a march came home since troops were last merged (also on start: some may have come back)
+
+
 def march_out(b):
-    """(used, total) march queues from the world map's 行军 label; None elsewhere."""
+    """(used, total) march queues from the world map's 行军 label; None elsewhere. Fewer out than at the last read
+    means a march came home: its troops wait for merge_home_troops."""
+    global _march_used, _troops_home
     v = b.p.call("Runtime.evaluate", expression=MARCH_JS, returnByValue=True)["result"].get("value")
     m = re.match(r"\s*(\d+)\s*/\s*(\d+)", v or "")
-    return (int(m.group(1)), int(m.group(2))) if m else None
+    if not m:
+        return None
+    used = int(m.group(1))
+    if _march_used is not None and used < _march_used:
+        _troops_home = True
+    _march_used = used
+    return used, int(m.group(2))
+
+
+def merge_home_troops(b):
+    """Before gather or hunt sends a march: when one came home, merge the troops first (车库/船坞/机场 and on the
+    ground), so they go out a level up. Ends on the world map. True when it merged."""
+    global _troops_home
+    out = march_out(b)
+    if not _troops_home or out is None or out[0] >= out[1]:
+        return False
+    _troops_home = False
+    import tools
+    close_popups(b)         # 主城: merging is on the home island
+    _store_last.clear()     # store_merge skips a store merged a moment ago
+    tools.merge_troops(b, tuple(tools.FACTORY))
+    log("march: troops came home, merged before sending")
+    close_popups(b)
+    to_world(b)
+    return True
 
 
 def gather_one(b, x, y, kind):
@@ -1147,6 +1251,7 @@ def hunt(b):
     _hunt_last = time.time()
     keep = tools.setting(b, "hunt_keep")
     to_world(b)
+    merge_home_troops(b)
     sent = 0
     for _ in range(3):
         energy, level = b.p.call("Runtime.evaluate", expression=HUD_JS, returnByValue=True)["result"].get("value") or [None, None]
@@ -1161,17 +1266,24 @@ def hunt(b):
 
 
 HUNT_TYPES = ("黑暗陆军", "黑暗海军", "黑暗空军")     # the player's order, each one the fallback of the one before
+BUILD_TECH = ("300000", "301000", "302000", "303000")     # 建造等级: 金矿, 兵工厂, 造船厂, 飞机厂
+MERGE_TECHS = ("310000", "311000", "312000", "313000")    # 合成等级上限, the same four
 
 
 def hunt_types():
     """The player's rule, by the drops: while any 单位等级 tech (陆、海、空) is under 作战指挥所's level, 黑暗陆军 first
-    (its 单位升级图纸 raise the units' 合成等级). Once all three stand at it, 黑暗海军 first (金矿升级图纸 for 金矿合成上限,
-    and the factories' 升级图纸). 黑暗空军 (设计图: 建造等级) is last either way; every kind is the fallback of the one before."""
+    (its 单位升级图纸 raise the units' 合成等级). Once all three stand at it, the lower of the other two rows of the
+    指挥所 goes first: 黑暗空军 (设计图) for 建造等级, 黑暗海军 (金矿升级图纸 and the factories' 升级图纸) for
+    合成等级上限; a tie or a row not read yet goes to 黑暗海军. Every kind is the fallback of the one before."""
     lv = [unit_tech.get(k) for k in BAG_PICK]
     core = unit_tech.get(HQ_CORE)
-    if core and all(v is not None and v >= core for v in lv):
-        return ("黑暗海军", "黑暗陆军", "黑暗空军")
-    return HUNT_TYPES
+    if not (core and all(v is not None and v >= core for v in lv)):
+        return HUNT_TYPES
+    build = [unit_tech[k] for k in BUILD_TECH if k in unit_tech]
+    merge = [unit_tech[k] for k in MERGE_TECHS if k in unit_tech]
+    if build and merge and min(build) < min(merge):
+        return ("黑暗空军", "黑暗海军", "黑暗陆军")
+    return ("黑暗海军", "黑暗陆军", "黑暗空军")
 
 
 def hunt_search(b, level, kind):
@@ -1733,8 +1845,9 @@ def close_popups_until(b, name):
 
 
 # bag items opened whenever the bag is: chests, diamond and food packs, recruit tickets. Not items that place something
-# (加油站, 空投支援 put a building or troops on the base), move the city or need a target
-BAG_OPEN = re.compile(r"(箱|招募券|抽卡券)$|抽奖|^(钻石|粮食|石油)\d+K?$|^雷达任务$")
+# (加油站, 空投支援 put a building or troops on the base), move the city or need a target. 金币砰砰宝箱 is kept: it
+# gives more gold at a higher commander level
+BAG_OPEN = re.compile(r"^(?!金币砰砰)(?:.*(箱|招募券|抽卡券)$)|抽奖|^(钻石|粮食|石油)\d+K?$|^雷达任务$")
 # 科技道具自选箱 asks which of four chests: the unit whose 作战指挥所 tech (单位等级) is lowest, as hq_tech last read
 # it. Ties go to the first; with no reading yet (no unit_tech.json) the box waits for hq_tech
 BAG_PICK = {"320000": "陆军科技宝箱", "321000": "海军科技宝箱", "322000": "空军科技宝箱"}
@@ -2154,7 +2267,7 @@ def hq_tech(b):
             tried.clear()
         close_popups_until(b, "HeadquartersPanelOld")
     lv = b.p.call("Runtime.evaluate", expression=HQ_LEVEL_JS, returnByValue=True)["result"].get("value") or {}
-    unit_tech.update({k: v for k, v in lv.items() if k in BAG_PICK or k == HQ_CORE})
+    unit_tech.update({k: v for k, v in lv.items() if k in BAG_PICK or k in BUILD_TECH or k in MERGE_TECHS or k == HQ_CORE})
     json.dump(unit_tech, open(UNIT_TECH_FILE, "w"))
     log(f"hq tech: researched {done}, unit tech {unit_tech}")
     close_popups(b)

@@ -395,7 +395,8 @@ class Bot:
                          ("strengthen", scene.strengthen),  # after the bag merged parts
                          ("merge", lambda b: b.merge_all()), ("hq tech", scene.hq_tech), ("hero skills", scene.hero_skills), ("card", scene.card_watch),
                          ("train", lambda b: b.train_all())):
-            self.run_step(name, lambda f=fn: f(self), seconds=scene.RTS_SECONDS if fn is scene.rts_farm else STEP_SECONDS)
+            self.run_step(name, lambda f=fn: f(self), seconds=scene.RTS_SECONDS if fn is scene.rts_farm
+                          else tools.MERGE_REFILL_BUDGET + STEP_SECONDS if name == "merge" else STEP_SECONDS)
         slow = ", ".join(f"{n} {t}s" for n, t in self.step_times if t >= 3)
         log(f"round: {round(time.time() - t0)}s ({slow})")
 
