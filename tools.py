@@ -172,7 +172,8 @@ def merge_cap(b, kind):
 
 def train_all(b, presses=4):
     """Queue troops in the idle 兵工厂, 造船厂 and 飞机厂 of the kind's best level (a lower one trains units that never find a
-    partner): 批量训练 from the 总览 panel, else tap each, then its train button (ProductingNode, paid with gold).
+    partner): 批量训练 from the 总览 panel, else tap each, then its train button (ProductingNode, paid with gold) presses
+    times. 批量训练 fills whole queues, so it is used only for the full 4 presses.
     VipArmyNode next to it is the paid 新兵增援权益 offer and is never pressed."""
     made = 0
     for kind in FACTORY.values():
@@ -192,7 +193,7 @@ def train_all(b, presses=4):
         # 批量训练 fills every idle queue, lower ones too: a lower one would train instead of merging (or train
         # units that never find a partner), so with one idle each best-level factory is trained by hand
         lower_idle = any(i["idle"] and i["level"] < top for i in fs)
-        if not lower_idle and quick_train(b, kind, top):
+        if presses >= 4 and not lower_idle and quick_train(b, kind, top):
             made += len(idle)
             continue
         for f in idle:
@@ -905,7 +906,7 @@ def expand(b, budget=EXPAND_BUDGET):
     1. troops merge first, in the 车库/船坞/机场
     2. 金矿 up to its best level and at least its minimum, factories up to their minimum on their best level and the
        lower ones deleted: upgrade_kind
-    3. train every kind (unless 自动造兵 is off)
+    3. train every kind (one press each while 自动造兵 is off)
     More 金矿 (造8合1) and the island tidy (一键整理) are left to the page's buttons: the player lays the island out
     by hand.
     Gold only."""
@@ -914,7 +915,7 @@ def expand(b, budget=EXPAND_BUDGET):
     for kind in UPGRADE:
         if time.time() < end:
             upgrade_kind(b, kind, end)
-    b.train_all()                       # skipped while 自动造兵 is off in the page
+    b.train_all()                       # one press each while 自动造兵 is off in the page
 
 
 def upgrade_kind(b, kind, end):
@@ -929,10 +930,10 @@ def upgrade_kind(b, kind, end):
             return top_after_merges(levels) >= setting(b, kind)
         return len(set(levels)) == 1 and len(levels) >= setting(b, kind)
     for _ in range(12):
-        if time.time() > end:
-            break
         before = sorted(i["level"] for i in buildings(b, kind))
         merge_kind(b, kind)
+        if time.time() > end:       # the deadline stops building back, not the merge: 一键合并 merges every kind
+            break
         fill_single(b, kind, rounds=6)
         now = sorted(i["level"] for i in buildings(b, kind))
         if (kind in TRAINS and not done(now)) or (kind not in TRAINS and len(now) < setting(b, kind)):

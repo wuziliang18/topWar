@@ -60,10 +60,11 @@ def job_label(job):
 
 
 # 设置 panel switches: (key, text, default); Bot.on reads them
-CFG_SWITCHES = [("train", "自动造兵", True), ("rts", "自动刷精英挑战上一关", True), ("hunt", "自动打同级黑暗军团", False)]
+CFG_SWITCHES = [("train", "自动造兵", True), ("rts", "自动刷精英挑战上一关", True), ("hunt", "自动打同级黑暗军团", False), ("donate", "联盟捐金币", True),
+                ("gather", "自动采集", True)]
 # 设置 panel rows: (key, text, default, min, max); tools.setting reads the values the page stores under these keys
-CFG_ROWS = [("金矿", "金矿最少", 10, 1, 40), ("兵工厂", "兵工厂最高级最少", 4, 1, 16), ("造船厂", "造船厂最高级最少", 4, 1, 16),
-            ("飞机厂", "飞机厂最高级最少", 4, 1, 16), ("gather", "采集队数", 2, 0, 3),
+CFG_ROWS = [("金矿", "金矿最少", 10, 1, 99), ("兵工厂", "兵工厂最高级最少", 4, 1, 16), ("造船厂", "造船厂最高级最少", 4, 1, 16),
+            ("飞机厂", "飞机厂最高级最少", 4, 1, 16),
             ("hunt_up", "打怪比我高几级", 5, 0, 10), ("hunt_keep", "打怪保留体力", 0, 0, 100)]
 # Pause button shown in the page header of the bot Chrome. It only flips localStorage.twbot_pause;
 # the bot reads that flag before every click. __twbotBeat is the bot's heartbeat for the label.
@@ -370,16 +371,16 @@ class Bot:
             self.step_times.append((name, round(time.time() - t0)))
 
     def on(self, key):
-        """A 设置 switch: the page's value, else its default (CFG_SWITCHES)."""
+        """A 设置 switch: the page's value, else its default (CFG_SWITCHES). A number counts too: gather was the
+        number row 采集队数 before, and a count stored then still reads as on, 0 as off (the page's checkbox agrees)."""
         v = getattr(self, "cfg", {}).get(key)
-        return v if isinstance(v, bool) else next(d for k, _, d in CFG_SWITCHES if k == key)
+        return bool(v) if isinstance(v, int) else next(d for k, _, d in CFG_SWITCHES if k == key)
 
     def train_all(self):
-        """The cycle's training, unless 自动造兵 is switched off in the page."""
+        """The cycle's training. With 自动造兵 switched off the player trains by hand, and an idle factory of the best level
+        (one just built, or one whose queue ran out) still gets a single press, so none stands empty."""
         import tools
-        if not self.on("train"):
-            return log("train: 自动造兵 is off, skipped")
-        tools.train_all(self)
+        tools.train_all(self, presses=4 if self.on("train") else 1)
 
     def cycle(self):
         import scene, tools
@@ -389,12 +390,12 @@ class Bot:
         # first thing after a start, then hourly; one more step's time past the budget for the closing train_all
         self.run_step("expand", self.expand, seconds=tools.EXPAND_BUDGET + STEP_SECONDS)
         for name, fn in (("collect", scene.collect), ("tasks", scene.claim_tasks), ("bounty", scene.bounty), ("rally", scene.auto_rally), ("radar", scene.radar), ("gather", scene.gather), ("hunt", scene.hunt), ("truck", scene.truck), ("treasure", scene.treasure_shop), ("mine", scene.mine_cave), ("adventure", scene.adventure), ("rts", scene.rts_farm),
-                         ("red dots", scene.red_dot_sweep), ("hero recruit", scene.hero_recruit), ("hero upstar", scene.hero_upstar), ("talent", scene.talent),
+                         ("red dots", scene.red_dot_sweep), ("hero recruit", scene.hero_recruit), ("hero upstar", scene.hero_upstar), ("talent", scene.talent), ("counter", scene.counter_study),
                          ("alliance", scene.alliance), ("donate", scene.alliance_donate), ("build donate", scene.alliance_build_donate), ("mail", scene.mail),
                          ("bag", scene.use_bag_items),      # after alliance gifts and mail, which fill the bag
                          ("strengthen", scene.strengthen),  # after the bag merged parts
                          ("merge", lambda b: b.merge_all()), ("hq tech", scene.hq_tech), ("hero skills", scene.hero_skills), ("card", scene.card_watch),
-                         ("train", lambda b: b.train_all())):
+                         ("train", lambda b: b.train_all()), ("airdrop", scene.secret_airdrop)):
             self.run_step(name, lambda f=fn: f(self), seconds=scene.RTS_SECONDS if fn is scene.rts_farm
                           else tools.MERGE_REFILL_BUDGET + STEP_SECONDS if name == "merge" else STEP_SECONDS)
         slow = ", ".join(f"{n} {t}s" for n, t in self.step_times if t >= 3)
@@ -417,7 +418,8 @@ class Bot:
         log("full run requested from the page")
 
     def merge_all(self):
-        """一键合并 every 10 minutes: building pairs up to the tech cap, troops in their stores."""
+        """一键合并 every 10 minutes: building pairs up to the tech cap (factories built back to their minimum), troops
+        in their stores."""
         import tools
         if time.time() - getattr(self, "_merge_last", 0) < 600:
             return
