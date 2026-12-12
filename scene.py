@@ -293,19 +293,34 @@ COIN_JS = """(() => {
 })()"""
 
 
+GOLD_JS = """(() => {
+  // the gold held (the HUD's figure, unrounded)
+  for (const n of ['GameData', 'DataCenter', 'DATA']) { try { const x = __require(n); if (x.DATA) return x.DATA.UserData._resourceData._coin; } catch (e) {} }
+  return null;
+})()"""
+
+
 def collect(b):
     """The coin bubble over the bank collects every mine at once. The map is panned to it wherever it is: after expand
     the bank is often off screen. At the map's edge the pan stops short of the middle (the bubble at x 227): a bubble
     on screen is tapped there."""
     spot = lambda: b.p.call("Runtime.evaluate", expression=COIN_JS, returnByValue=True)["result"].get("value")
+    gold = lambda: b.p.call("Runtime.evaluate", expression=GOLD_JS, returnByValue=True)["result"].get("value")
     if not spot():
         return log("collect: no coin bubble")
-    pan_to(b, spot)
-    i = map_button(b, "CoinCollectNode/ItemName")
-    if not i:
-        return log("collect: coin bubble could not be brought on screen")
-    b.click(i["x"], i["y"], wait=0.8)
-    log(f"collected {i['text']}")
+    for _ in range(2):
+        close_popups(b)         # a window over the map takes the tap and the bubble stays uncollected
+        pan_to(b, spot)
+        i = map_button(b, "CoinCollectNode/ItemName")
+        if not i:
+            return log("collect: coin bubble could not be brought on screen")
+        before = gold()
+        b.click(i["x"], i["y"], wait=1.5)
+        after = gold()
+        if before is None or after is None or after > before:
+            log(f"collected {i['text']}")
+            break
+        log(f"collect: tapped {i['text']}, gold did not rise ({tips(b)[-60:]})")
     close_popups(b)
 
 
