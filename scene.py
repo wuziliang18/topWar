@@ -127,7 +127,7 @@ _rally_try_until = 0.0
 
 
 def join_rally(b, on):
-    """The 「xx已发起对战锤-4000集结！ 加入」 bubble by the alliance icon: 加入 → 一键上阵 → 出征. Left alone while a radar
+    """The 「xx已发起对战锤-4000集结！ 加入」 bubble by the alliance icon: 加入 → one unit (rally_march). Left alone while a radar
     task waits for a queue or every queue is out; a failed try waits a minute. True when it pressed 加入."""
     global _rally_try_until
     j = next((i for i in on if "prefabAssemblyMailTips" in i["path"] and i["text"].strip() == "加入"), None)
@@ -142,7 +142,7 @@ def join_rally(b, on):
     if "NBattleMain" in after:
         # sample for the march-time check: the bubble's and the lineup panel's text, till its format is known
         log(f"rally: sample bubble={bubble[-120:]!r} panel={tips(b)[:300]!r}")
-        log(f"rally: joined from the bubble, sent {send_march(b)}")
+        log(f"rally: joined from the bubble, sent {rally_march(b)}")
     else:
         log(f"rally: 加入 opened {after}: {tips(b)[-80:]}")
     return True
@@ -999,6 +999,26 @@ def send_march(b, wait=2.0, guard=True):
     return not march_refused(b) and went
 
 
+def rally_march(b):
+    """出征 a rally from the open NBattleMain with one unit, the strongest in reserve: a rally pays its 队员奖励 per
+    member whatever it brings, and a full lineup would take the places other members need. No gathering hero goes."""
+    clear_lineup(b)
+    guard_heroes(b)
+    seen = [u for u in battle_state(b).get("reserve", []) if u["seen"]]
+    if seen:
+        u = max(seen, key=lambda u: u["p"])
+        b.click(u["x"], u["y"], wait=0.6)
+    march = find(b, "win", text="出征") or find(b, "win", name="button", text="战斗")     # our own 战锤 rally showed 战斗
+    went = bool(seen) and bool(march) and safe(march) and "NBattleMain" not in press(b, march, wait=2.0)
+    if march_refused(b):
+        close_popups_until(b, "NBattleMain")
+        went = False
+    if not went:
+        clear_lineup(b)
+        close_popups(b)
+    return went
+
+
 def open_search(b, toggle, text):
     """The world map's 搜索 panel (btn_Fight) on its tab toggle/text. True when the tab is shown."""
     f = find(b, "hud", name="btn_Fight")
@@ -1383,7 +1403,8 @@ def hunt(b):
     nearest one the search finds, while 体力 stays above 设置's 打怪保留体力 and a march queue is free: 搜索 → 敌军 → level → 搜索 → 攻击 (5 体力, never 攻击5次) → 出征 with the strongest units (hunt_march), none while the
     enemy is stronger. Off unless
     设置's 自动打同级黑暗军团 is on (the user asked for these fights). While the game's 自动打野 lasts none of this runs:
-    its stopped queue is sent out again instead (auto_hunt_restart), whatever that switch says."""
+    its stopped queue is sent out again instead (auto_hunt_restart), whatever that switch says. 战锤 rallies of our
+    own (start_rallies) go before all of it, 自动打野 or not: they pay more for the 体力."""
     import tools
     global _hunt_last
     if time.time() - _hunt_last < HUNT_EVERY or time.time() < _march_full_until:
@@ -1393,6 +1414,9 @@ def hunt(b):
     t = b.p.call("Runtime.evaluate", expression=DROID_JS, returnByValue=True)["result"].get("value")
     if t is not None and 0 <= t <= 2400:    # every day from the reset to the droid's end: queues kept free for it
         return log("hunt: 联盟机甲 time, queues kept for its rally")
+    if "战锤" in _rally_used_up and start_rallies(b):
+        _hunt_last = time.time()
+        return
     # the game's own 自动打野 spends the same 体力 on the same monsters: while its time lasts the 体力 is its own,
     # and once 体力 is back a stopped queue is sent out again (the player set it up, whatever 设置 says)
     auto = b.p.call("Runtime.evaluate", expression=AUTO_HUNT_JS, returnByValue=True)["result"].get("value")
@@ -1424,6 +1448,46 @@ def hunt(b):
         sent += 1
     log(f"hunt: {sent} attacks sent")
     close_popups(b)
+
+
+RALLY_COST = 10            # 体力 a 战锤 rally of our own takes
+
+
+def start_rallies(b):
+    """Once today's 战锤 队员奖励次数 are used up (auto_rally), 体力 goes to 战锤 rallies of our own before 黑暗军团:
+    搜索 → 集结 → 战锤-4000 → 搜索 (the level as the player left it) → 集结 -10 → one unit (rally_march). One strong
+    unit beats it alone (a 92M unit, a 37.1M lv49). While 体力 stays above 打怪保留体力 plus 10 and a queue is free, at
+    most 3. True when one went."""
+    import tools
+    keep = tools.setting(b, "hunt_keep")
+    to_world(b)
+    sent = 0
+    for _ in range(3):
+        energy = b.p.call("Runtime.evaluate", expression=HUD_JS, returnByValue=True)["result"].get("value") or [None]
+        energy = int(re.sub(r"\D", "", energy[0] or "") or 0)
+        if energy < keep + RALLY_COST or march_full(b) is not False:
+            break
+        if not open_search(b, "toggle3", "集结"):
+            log("rally: search panel did not open")
+            break
+        t = find(b, "win", name="toggleItemMonster", text="战锤-4000")
+        if t:
+            b.click(t["x"], t["y"], wait=0.8)
+        go = find(b, "win", name="btnFix", text="搜索")
+        if not t or not go or "NWorldMapAssemblyEnemyComponent" not in press(b, go, wait=3.5):
+            log("rally: no 战锤 found")
+            break
+        r = next((i for i in buttons(b, "win") if i["name"] == "Btn" and i["text"].startswith("集结")), None)
+        if not r or "NBattleMain" not in press(b, r, wait=2.0):
+            log(f"rally: 集结 did not open the lineup ({tips(b)[:60]})")
+            break
+        if not rally_march(b):
+            break
+        sent += 1
+        to_world(b)
+    log(f"rally: {sent} 战锤 rallies of our own started")
+    close_popups(b)
+    return sent > 0
 
 
 HUNT_TYPES = ("黑暗陆军", "黑暗海军", "黑暗空军")     # the player's order, each one the fallback of the one before
@@ -2311,15 +2375,12 @@ def use_soldiers(b):
     return used
 
 
-def merge_parts(b):
-    """强化 tab: 一键合成 shows every 3-into-1 the parts allow, then 合成. Free; True when it ran."""
-    tab = find(b, "win", name="toggle5")
-    if not tab:
-        return False
-    b.click(tab["x"], tab["y"], wait=1.0)
+def bag_merge(b):
+    """The open BagPanel tab's 一键合成: it shows every 3-into-1 the tab's items allow (WareHouseMergePanel), then 合成.
+    Free; True when it ran."""
     one = None
-    for part in [i for i in buttons(b, "win") if i["name"] == "PropItem"]:      # only a part with 3+ shows it
-        b.click(part["x"], part["y"], wait=0.5)
+    for item in [i for i in buttons(b, "win") if i["name"] == "PropItem"]:      # only an item with 3+ shows it
+        b.click(item["x"], item["y"], wait=0.5)
         one = find(b, "win", name="composeAllBtn")
         if one:
             break
@@ -2332,6 +2393,15 @@ def merge_parts(b):
     press(b, go, wait=1.5)
     close_popups_until(b, "BagPanel")
     return True
+
+
+def merge_parts(b):
+    """强化 tab: its 一键合成 (bag_merge). Free; True when it ran."""
+    tab = find(b, "win", name="toggle5")
+    if not tab:
+        return False
+    b.click(tab["x"], tab["y"], wait=1.0)
+    return bag_merge(b)
 
 
 ARSENAL_EVERY = 3600
@@ -2682,9 +2752,24 @@ def skill_plan(state):
     return plan
 
 
+def merge_skill_books(b):
+    """背包 → 英雄 → 技能仓库, then its 一键合成 (bag_merge), which merges every kind of book at once."""
+    i = find(b, "hud", name="btnBag")
+    if not i or "BagPanel" not in press(b, i, wait=1.0):
+        return log("hero skills: bag did not open")
+    t = find(b, "win", name="toggle4", text="英雄")
+    if t:
+        b.click(t["x"], t["y"], wait=1.0)
+    t = next((i for i in buttons(b, "win") if i["name"] == "toggle2" and i["text"] == "技能仓库"), None)
+    if t:
+        b.click(t["x"], t["y"], wait=1.2)
+    log(f"hero skills: books merged with 一键合成: {bool(t) and bag_merge(b)}")
+    close_popups(b)
+
+
 def hero_skills(b):
-    """Plan the skill books (skill_plan) and log it. Read-only for now: the equip and merge windows have not been seen
-    with a free slot or three books, so nothing is pressed yet."""
+    """Plan the skill books (skill_plan) and log it; a plan with a 合成 merges them all with 一键合成 (merge_skill_books).
+    Equipping stays read-only: that window has not been seen with a free slot, so nothing is pressed for it."""
     global _hero_skill_last
     if time.time() - _hero_skill_last < HERO_SKILL_EVERY:
         return
@@ -2696,6 +2781,8 @@ def hero_skills(b):
     waiting = [f"{h['name']}{h['star']}星" for h in state["heroes"] if h["lineup"] and not any(s["open"] for s in h["slots"])]
     log(f"hero skills: {len(state['books'])} books, plan "
         f"{[(a, w, f'{x['name']} {x['level']}级') for a, w, x in plan] or 'none'}, lineup heroes with no open slot {waiting}")
+    if any(a == "合成" for a, _, _ in plan):
+        merge_skill_books(b)
 
 
 CARD_JS = r"""(() => {
