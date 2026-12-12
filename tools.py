@@ -170,10 +170,9 @@ def merge_cap(b, kind):
     return b.p.call("Runtime.evaluate", expression=f"{MERGE_CAP_JS}({g})", returnByValue=True)["result"].get("value")
 
 
-def train_all(b, presses=4):
+def train_all(b):
     """Queue troops in the idle 兵工厂, 造船厂 and 飞机厂 of the kind's best level (a lower one trains units that never find a
-    partner): 批量训练 from the 总览 panel, else tap each, then its train button (ProductingNode, paid with gold) presses
-    times. 批量训练 fills whole queues, so it is used only for the full 4 presses.
+    partner): 批量训练 from the 总览 panel, else tap each, then its train button (ProductingNode, paid with gold) 4 times.
     VipArmyNode next to it is the paid 新兵增援权益 offer and is never pressed."""
     made = 0
     for kind in FACTORY.values():
@@ -193,7 +192,7 @@ def train_all(b, presses=4):
         # 批量训练 fills every idle queue, lower ones too: a lower one would train instead of merging (or train
         # units that never find a partner), so with one idle each best-level factory is trained by hand
         lower_idle = any(i["idle"] and i["level"] < top for i in fs)
-        if presses >= 4 and not lower_idle and quick_train(b, kind, top):
+        if not lower_idle and quick_train(b, kind, top):
             made += len(idle)
             continue
         for f in idle:
@@ -211,7 +210,7 @@ def train_all(b, presses=4):
             if not btn:
                 log(f"tools: train {kind} lv{f['level']}: no produce button")
                 continue
-            for _ in range(presses):
+            for _ in range(4):
                 b.click(*btn, wait=0.6)
             made += 1
             b.close_popups()
@@ -848,7 +847,7 @@ def expand(b, budget=EXPAND_BUDGET):
     1. troops merge first, in the 车库/船坞/机场
     2. 金矿 up to its best level and at least its minimum, factories up to their minimum on their best level and the
        lower ones deleted: upgrade_kind
-    3. train every kind (one press each while 自动造兵 is off)
+    3. train every kind (none while 自动造兵 is off)
     More 金矿 (造8合1) and the island tidy (一键整理) are left to the page's buttons: the player lays the island out
     by hand.
     Gold only."""
@@ -857,7 +856,7 @@ def expand(b, budget=EXPAND_BUDGET):
     for kind in UPGRADE:
         if time.time() < end:
             upgrade_kind(b, kind, end)
-    b.train_all()                       # one press each while 自动造兵 is off in the page
+    b.train_all()                       # none while 自动造兵 is off in the page
 
 
 def mines_ready(b, levels=None):

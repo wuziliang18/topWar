@@ -379,10 +379,10 @@ class Bot:
         return bool(v) if isinstance(v, int) else next(d for k, _, d in CFG_SWITCHES if k == key)
 
     def train_all(self):
-        """The cycle's training. With 自动造兵 switched off the player trains by hand, and an idle factory of the best level
-        (one just built, or one whose queue ran out) still gets a single press, so none stands empty."""
+        """The cycle's training; none while 自动造兵 is switched off (the island has no room for more troops)."""
         import tools
-        tools.train_all(self, presses=4 if self.on("train") else 1)
+        if self.on("train"):
+            tools.train_all(self)
 
     def cycle(self):
         import scene, tools

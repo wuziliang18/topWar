@@ -278,11 +278,32 @@ def map_button(b, path):
 
 # ---- steps ----
 
+COIN_JS = """(() => {
+  // screen spot of the coin bubble over the bank, off screen too (read() misses it while the bank is off screen)
+  let n = null;
+  const walk = x => { if (n) return; if (x.name === 'ItemName' && x.parent && x.parent.name === 'CoinCollectNode'
+                                         && x.parent.parent && x.parent.parent.name === 'BuildingUINode' && x.activeInHierarchy) { n = x; return; }
+                      x.children.forEach(walk); };
+  walk(cc.director.getScene());
+  if (!n) return null;
+  const r = cc.game.canvas.getBoundingClientRect(), d = cc.view.getDesignResolutionSize();
+  const cam = cc.Camera.findCamera(n), cw = cam.node.convertToWorldSpaceAR(cc.v2(0, 0)), w = n.convertToWorldSpaceAR(cc.v2(0, 0));
+  const k = cam.zoomRatio * r.height / d.height;
+  return {x: Math.round(r.left + r.width / 2 + (w.x - cw.x) * k), y: Math.round(r.top + r.height / 2 - (w.y - cw.y) * k)};
+})()"""
+
+
 def collect(b):
-    """The coin bubble over the bank collects every mine at once."""
-    if not pan_to(b, lambda: map_button(b, "CoinCollectNode/ItemName")):
+    """The coin bubble over the bank collects every mine at once. The map is panned to it wherever it is: after expand
+    the bank is often off screen. At the map's edge the pan stops short of the middle (the bubble at x 227): a bubble
+    on screen is tapped there."""
+    spot = lambda: b.p.call("Runtime.evaluate", expression=COIN_JS, returnByValue=True)["result"].get("value")
+    if not spot():
         return log("collect: no coin bubble")
+    pan_to(b, spot)
     i = map_button(b, "CoinCollectNode/ItemName")
+    if not i:
+        return log("collect: coin bubble could not be brought on screen")
     b.click(i["x"], i["y"], wait=0.8)
     log(f"collected {i['text']}")
     close_popups(b)
