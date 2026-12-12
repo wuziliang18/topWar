@@ -255,40 +255,6 @@ def clear_point(b, i):
     return None
 
 
-def walk_closer(b, kind, a, t, hops, near):
-    """Drag a towards t in hops, each onto open ground (or sea) up to ~450 px along the way, until a is within
-    near tiles of t. Both re-read, or (None, None)."""
-    for _ in range(hops):
-        a, t = refind(b, kind, a, t)
-        if not (a and t):
-            return None, None
-        if tile_dist(a, tile(t)) <= near:
-            return a, t
-        if not pan_pair_into_view(b, kind, a, a)[0]:     # centre a
-            return None, None
-        a, t = refind(b, kind, a, t)
-        dx, dy = t["x"] - a["x"], t["y"] - a["y"]
-        dist = (dx * dx + dy * dy) ** 0.5 or 1
-        step = min(450, dist - 40)
-        gx, gy = a["x"] + dx / dist * step, a["y"] + dy / dist * step
-        others = [j for j in all_buildings(b) if j["id"] != a["id"]] + scene.buttons(b, "map")
-        spots = sorted(((sx, sy) for sx in range(int(gx) - 120, int(gx) + 121, 20)
-                        for sy in range(int(gy) - 90, int(gy) + 91, 15)
-                        if bot.on_map(sx, sy) and 150 < sx < 1450 and 130 < sy < 670
-                        and all(abs(sx - j["x"]) > 45 or abs(sy - j["y"]) > 35 for j in others)),
-                       key=lambda p: (p[0] - gx) ** 2 + (p[1] - gy) ** 2)
-        grab = clear_point(b, a)
-        if not spots or not grab:
-            return None, None
-        before = a["pos"]
-        drag(b, grab, spots[0])
-        time.sleep(0.4)
-        a2 = find(b, kind, a["id"])
-        if not a2 or a2["pos"] == before:   # the game refused the spot
-            return None, None
-    return None, None
-
-
 def fits(a, t):
     return all(bot.on_map(*pt(i)) and 120 < i["x"] < 1480 and 120 < i["y"] < 660 for i in (a, t))
 
@@ -588,12 +554,18 @@ def delete_building(b, kind, u):
     return find(b, kind, u["id"]) is None
 
 
+PRUNE_GAP = 3       # a lone one is deleted only this many levels or more under its kind's best: rebuilding costs a lot
+
+
 def prune_singles(b, kind):
     """Delete a 金矿 alone on a level under the one a 4-into-1 batch comes out at: nothing can ever pair with it
-    (a batch that failed half way leaves such). Only while the kind keeps its minimum (设置) without it."""
+    (a batch that failed half way leaves such), and PRUNE_GAP or more under the best. Only while the kind keeps its
+    minimum (设置) without it."""
     items = buildings(b, kind)
     count = Counter(i["level"] for i in items)
-    lone = [i for i in items if count[i["level"]] == 1 and i["level"] < built_level(kind) and free(kind, i)]
+    top = max(count, default=0)
+    lone = [i for i in items if count[i["level"]] == 1 and i["level"] < built_level(kind)
+            and i["level"] <= top - PRUNE_GAP and free(kind, i)]
     gone = 0
     for i in sorted(lone, key=lambda i: i["level"]):
         if len(items) - gone - 1 < setting(b, kind):
@@ -616,14 +588,14 @@ def top_after_merges(levels):
 
 def prune_factories(b, kind):
     """Delete the idle factories under the kind's best level once its minimum (设置) stand on it, and only those
-    with no partner on their level (training ones count): a lone one trains troops that never pair with the best
-    ones. A pair stays and merges up, past the minimum if so."""
+    with no partner on their level (training ones count) and PRUNE_GAP or more under the best: a lone one trains
+    troops that never pair with the best ones. A pair stays and merges up, past the minimum if so."""
     fs = buildings(b, kind)
     count = Counter(i["level"] for i in fs)
     top = max(count, default=0)
     if count[top] < setting(b, kind):
         return 0
-    low = sorted((i for i in fs if i["level"] < top and count[i["level"]] == 1 and free(kind, i)),
+    low = sorted((i for i in fs if i["level"] <= top - PRUNE_GAP and count[i["level"]] == 1 and free(kind, i)),
                  key=lambda i: i["level"])
     gone = sum(1 for i in low if delete_building(b, kind, i))
     if low:
@@ -636,7 +608,7 @@ STORE = {"战车": scene.STORES["车库"], "船": scene.STORES["船坞"], "飞�
 TRAINS = set(FACTORY.values())          # buildings that train troops
 
 
-def lone_levels(levels, floor, gap=3):
+def lone_levels(levels, floor, gap=PRUNE_GAP):
     """The levels whose unit will never find a partner: alone on its level, below floor (what the factories train;
     new units come at the factory's level), and gap or more levels under the best. Shared by prune on the ground
     and scene.store_prune in the 车库/船坞/机场."""
@@ -657,42 +629,12 @@ def prune(b, kind):
     return gone
 
 
-def gather(b, kind, radius=6, limit=20):
-    """Drag units more than radius tiles from the kind's centre in towards it, highest level first. Only units on
-    the same screen as the group: farther ones are left for the player."""
-    moved, stuck = 0, set()
-    for _ in range(limit):
-        units = [i for i in buildings(b, kind) if free(kind, i)]
-        c = centre(units)
-        out = sorted((i for i in units if tile_dist(i, c) > radius and i["id"] not in stuck), key=lambda i: -i["level"])
-        if not out:
-            break
-        a = out[0]
-        t = min((i for i in units if tile_dist(i, c) <= radius), key=lambda i: tile_dist(i, tile(a)), default=None)
-        if not t:
-            break
-        before = tile(a)
-        if not all(pan_pair_into_view(b, kind, a, t)):
-            log(f"tools: gather {kind}: lv{a['level']} at {before} is a screen away, left for you")
-            stuck.add(a["id"])
-            continue
-        walk_closer(b, kind, a, t, hops=1, near=radius // 2)
-        a2 = find(b, kind, a["id"])
-        if not a2 or tile(a2) == before:
-            log(f"tools: gather {kind}: lv{a['level']} at {before} would not move")
-            stuck.add(a["id"])
-            continue
-        moved += 1
-    log(f"tools: gather {kind}: moved {moved}")
-    return moved
-
-
 def clean(b, kind):
-    """Merge a troop kind, delete what can never merge (merging again when any went), then pull the rest together."""
+    """Merge a troop kind, then delete what can never merge (merging again when any went). Where the troops stand is
+    left to the player."""
     merge_kind(b, kind)
     if prune(b, kind):
         merge_kind(b, kind)
-    gather(b, kind)
 
 
 def built_level(kind, lv=None):
@@ -918,25 +860,36 @@ def expand(b, budget=EXPAND_BUDGET):
     b.train_all()                       # one press each while 自动造兵 is off in the page
 
 
+def mines_ready(b, levels=None):
+    """金矿 stand at their minimum (设置) on their best level: upgrade_kind's goal for them, and the factories are built
+    only then. A lone low one that no batch can raise is not one of the minimum, and is deleted (prune_singles) once
+    PRUNE_GAP under the best. levels: the 金矿 levels, read now when None."""
+    if levels is None:
+        levels = [i["level"] for i in buildings(b, "金矿")]
+    return levels.count(max(levels, default=0)) >= setting(b, "金矿")
+
+
 def upgrade_kind(b, kind, end):
-    """Merge a kind's pairs, raise the lone lower ones with 4-into-1 batches and add new ones, until 金矿 all stand
-    on their best level at their minimum or more, and each factory kind has its minimum on its best level (设置);
-    or nothing changes.
-    Then the lone factories under the best level are deleted (prune_factories). Busy factories sit out (training
-    ones cannot merge) but count toward the minimum by the level their pairs reach (top_after_merges): nothing is
-    built for a level they will fill."""
+    """Merge a kind's pairs, raise the lone lower ones with 4-into-1 batches and add new ones, until each kind has
+    its minimum on its best level (设置; 金矿: mines_ready); or nothing changes. Until 金矿 are done (mines_ready),
+    factories only merge: nothing is built or deleted.
+    Then the lone ones PRUNE_GAP or more under the best level are deleted (prune_factories, prune_singles). Busy
+    factories sit out (training ones cannot merge) but count toward the minimum by the level their pairs reach
+    (top_after_merges): nothing is built for a level they will fill."""
+    if kind in TRAINS and not mines_ready(b):     # 金矿 come first (the player): factories only merge till then
+        merge_kind(b, kind)
+        return log(f"tools: upgrade {kind}: merge only, 金矿 not {setting(b, '金矿')} on their best level yet")
     def done(levels):
         if kind in TRAINS:
             return top_after_merges(levels) >= setting(b, kind)
-        return len(set(levels)) == 1 and len(levels) >= setting(b, kind)
-    for _ in range(12):
+        return mines_ready(b, levels)
+    while True:     # ends on the deadline, when nothing changes, or when done
         before = sorted(i["level"] for i in buildings(b, kind))
         merge_kind(b, kind)
         if time.time() > end:       # the deadline stops building back, not the merge: 一键合并 merges every kind
             break
         fill_single(b, kind, rounds=6)
-        now = sorted(i["level"] for i in buildings(b, kind))
-        if (kind in TRAINS and not done(now)) or (kind not in TRAINS and len(now) < setting(b, kind)):
+        if not done(sorted(i["level"] for i in buildings(b, kind))):
             grow(b, kind)
         after = sorted(i["level"] for i in buildings(b, kind))
         if after == before or done(after):
@@ -952,8 +905,9 @@ MERGE_REFILL_BUDGET = 300   # seconds 一键合并 may spend building factories 
 
 
 def merge_down(b):
-    """Merge every pair of each building kind up to its tech cap. Factories are built back to their minimum on their
-    best level right away (upgrade_kind): fewer of them train fewer troops. 金矿 wait for expand."""
+    """Merge every pair of each building kind up to its tech cap. Once 金矿 are done (mines_ready), factories are
+    built back to their minimum on their best level right away (upgrade_kind): fewer of them train fewer troops.
+    金矿 wait for expand."""
     end = time.time() + MERGE_REFILL_BUDGET
     for kind in UPGRADE:
         if kind in TRAINS:
@@ -963,8 +917,7 @@ def merge_down(b):
 
 
 def merge_all(b):
-    """一键合并: every building kind's pairs up to the tech cap (factories built back to their minimum at once,
-    金矿 by expand), every troop kind in its store."""
+    """一键合并: every building kind's pairs up to the tech cap (merge_down), every troop kind in its store."""
     merge_down(b)
     merge_troops(b, tuple(FACTORY))
 

@@ -877,8 +877,9 @@ def to_world(b):
 
 
 def march_full(b):
-    """True when every march queue is out (行军 3/3), or was a moment ago; then the march steps (gather, hunt, radar
-    attacks) are skipped instead of opening the paid AddMarchUINode offer. Reads the world map label; None elsewhere."""
+    """True when every march queue is out (行军 3/3), or was a moment ago; then hunt, radar attacks and rallies are
+    skipped instead of opening the paid AddMarchUINode offer (gather reads 行军 itself and sends as soon as a queue is
+    free). Reads the world map label; None elsewhere."""
     global _march_full_until
     if time.time() < _march_full_until:
         return True
@@ -905,11 +906,13 @@ def march_refused(b):
 # heroes for a march, slot by slot; a name not in the picker (out on a march or a dig) is skipped. 琪琪: 体力 -2 and
 # attack +40% on 黑暗军团. 夜莺, 石太郎: 采集速度. MINE_KEEP are kept off 次元矿洞 digs so they are home for these.
 GATHER_HEROES = ("夜莺", "石太郎")
+FOOD_HEROES = ("欧尼尔", "鲍勃")     # low power, in no lineup: the 粮食 team
 HUNT_HEROES = ("琪琪",)
-MINE_KEEP = GATHER_HEROES + HUNT_HEROES
+MINE_KEEP = GATHER_HEROES + FOOD_HEROES + HUNT_HEROES
 HERO_PICK_JS = r"""((names) => {
-  // the 英雄列表 picker a NBattleMain hero slot opens: the first of names it lists, scrolled into view, and where to
-  // tap it; cur when it is that slot's hero already
+  // the 英雄列表 picker a NBattleMain hero slot opens: the first of names it lists, scrolled into view, where to tap
+  // it, and cur when it is that slot's hero already; with none of names listed, every hero it lists and the slot's
+  // current one (now)
   let dlg = null;
   const w = n => { if (!dlg && n.name === 'HeroSelectMarchPopup' && n.activeInHierarchy) dlg = n; else n.children.forEach(w); };
   w(cc.find('UICanvas'));
@@ -917,10 +920,12 @@ HERO_PICK_JS = r"""((names) => {
   const items = [], walk = n => { if (n.name === 'item' && n.parent && n.parent.name === 'nodeItemContent') items.push(n); n.children.forEach(walk); };
   walk(dlg);
   const nameOf = n => (n.getComponentsInChildren(cc.Label).find(l => l.node.name === 'name' && l.string && !/^\d+$/.test(l.string) && l.string !== '当前选择') || {}).string || '';
-  const listed = items.map(nameOf), name = names.find(x => listed.indexOf(x) >= 0);
-  if (!name) return {listed};
+  const isCur = n => n.getComponentsInChildren(cc.Label).some(l => l.string === '当前选择' && l.node.activeInHierarchy);
+  const listed = items.map(nameOf), at = items.findIndex(isCur), now = at >= 0 ? listed[at] : '';
+  const name = names.find(x => listed.indexOf(x) >= 0);
+  if (!name) return {listed, now};
   const n = items[listed.indexOf(name)];
-  const cur = n.getComponentsInChildren(cc.Label).some(l => l.string === '当前选择' && l.node.activeInHierarchy);
+  const cur = isCur(n);
   const sv = dlg.getComponentInChildren(cc.ScrollView), view = sv.content.parent;
   const ny = sv.content.convertToNodeSpaceAR(n.convertToWorldSpaceAR(cc.v2(0, 0))).y;
   sv.scrollToOffset(cc.v2(0, Math.max(0, Math.min(sv.getMaxScrollOffset().y, -ny - view.height / 2))), 0);
@@ -954,12 +959,41 @@ def pick_heroes(b, names):
     return got
 
 
-def send_march(b, wait=2.0):
+GATHER_LOCK = GATHER_HEROES + FOOD_HEROES     # only gather sends these: every other march swaps them out (guard_heroes)
+
+
+def guard_heroes(b):
+    """On the open NBattleMain, put the strongest listed hero outside GATHER_LOCK into any slot holding a gathering
+    hero: the panel keeps the heroes of the last march, so a hunt, rally, truck or radar march would take them."""
+    heads = [i for i in buttons(b, "win") if i["name"] == "TroopsHeadItem" and "Herobgnode" in i["path"]]
+    placed = set()          # heroes of the slots checked so far: picking one swaps the gathering hero into its slot
+    for h in heads:
+        b.click(h["x"], h["y"], wait=1.5)
+        r = b.p.call("Runtime.evaluate", expression=f"{HERO_PICK_JS}([])", returnByValue=True)["result"].get("value")
+        if not r or r["now"] not in GATHER_LOCK:
+            if r:
+                placed.add(r["now"])
+            close_popups_until(b, "NBattleMain")
+            continue
+        other = next((n for n in r["listed"] if n and n not in GATHER_LOCK and n not in placed and n != r["now"]), None)
+        pos = other and b.p.call("Runtime.evaluate", expression=f"{HERO_PICK_JS}({json.dumps([other])})",
+                                 returnByValue=True)["result"].get("value")
+        if pos and "name" in pos and not pos["cur"]:
+            b.click(pos["x"], pos["y"], wait=1.5)
+            placed.add(other)
+            log(f"march: {r['now']} kept for gathering, {other} goes instead")
+        else:
+            close_popups_until(b, "NBattleMain")
+
+
+def send_march(b, wait=2.0, guard=True):
     """一键上阵, then 出征 on the open NBattleMain. True when the march left: the panel closed and the game did not offer
-    AddMarchUINode."""
+    AddMarchUINode. guard: no gathering hero goes (guard_heroes); only gather's own marches pass False."""
     quick = find(b, "win", text="一键上阵")
     if quick:
         press(b, quick, wait=1.0)
+    if guard:
+        guard_heroes(b)
     march = find(b, "win", text="出征")
     went = bool(march) and safe(march) and "NBattleMain" not in press(b, march, wait=wait)
     return not march_refused(b) and went
@@ -981,12 +1015,17 @@ def open_search(b, toggle, text):
 _radar_waiting = False      # a radar 攻击 task found every queue out: gather leaves the next free queue to it
 _radar_store = None         # (雷达储存任务数, its cap) at the last radar read
 RADAR_STORE_FULL = 3        # 储存任务数 this close to its cap counts as full: 主力 comes home for the radar
-# a card of the 资源田 tab, not a button in the scene. Only 金矿: besides gold it may drop 金矿设计图 (raises the level new
-# 金矿 are built at); 油田 (804, 534) and 农田 (941, 534) give resources only
-GATHER_FIELD = (667, 534, "金矿")
-GATHER_RETRY = 600          # 大郎's heroes not home or no field found: try again after this long
-_gather_until = 0.0
-GATHER_FILE = os.path.join(D, "gather.json")    # {"dalang": marchId of 大郎's march}: kept over restarts
+# a card of the 资源田 tab, not a button in the scene: 金矿 (667, 534), 油田 (804, 534), 农田 (941, 534). The player
+# sends 金矿 marches by hand
+OIL_FIELD = (804, 534, "石油")
+FOOD_FIELD = (941, 534, "粮食")
+# the gathering teams, in order: (name, 资源田 card x, y, kind, heroes). 大郎 always; 粮食 only with 3 march queues or
+# more, one queue then staying free for 主力's hunts. A team's heroes not home: it does not go (no one else in their
+# place). The 粮食 team takes the weakest troops home (weak_lineup), so 主力's stay for hunting
+GATHER_TEAMS = (("dalang", *OIL_FIELD, GATHER_HEROES), ("food", *FOOD_FIELD, FOOD_HEROES))
+GATHER_RETRY = 600          # a team's heroes not home or no field found: it tries again after this long
+_gather_until = {}          # team name: when it tries again
+GATHER_FILE = os.path.join(D, "gather.json")    # {team name: marchId of its march}: kept over restarts
 
 
 ENERGY_JS = """(() => {
@@ -1020,22 +1059,23 @@ def march_cells(b):
     return [tuple(c) for c in b.p.call("Runtime.evaluate", expression=MARCH_CELLS_JS, returnByValue=True)["result"].get("value") or []]
 
 
-def dalang_id(set_to=None):
-    """marchId of 大郎's march (the one gather sends with GATHER_HEROES), kept in GATHER_FILE so a restart knows it.
-    With set_to, stores that one."""
-    if set_to is not None:
-        json.dump({"dalang": set_to}, open(GATHER_FILE, "w"))
-        return set_to
+def team_ids():
+    """{team name: marchId} of the GATHER_TEAMS marches gather sent, kept in GATHER_FILE so a restart knows them."""
     try:
-        return json.load(open(GATHER_FILE)).get("dalang") or None
-    except (OSError, ValueError, AttributeError):
-        return None
+        v = json.load(open(GATHER_FILE))
+        return v if isinstance(v, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def set_team_id(name, mid):
+    json.dump({**team_ids(), name: mid}, open(GATHER_FILE, "w"))
 
 
 def recall_main(b):
-    """主力 out gathering (a gathering march that is not 大郎's, the player's own included) comes home once 体力 is
-    one hunt short of its cap or the radar's 储存任务数 is nearly full. Its gathered load comes home with it. Field
-    popup → 撤回 (free)."""
+    """主力 out gathering (a gathering march that none of the GATHER_TEAMS sent (team_ids), the player's own
+    included) comes home once 体力 is one hunt short of its cap or the radar's 储存任务数 is nearly full. Its
+    gathered load comes home with it. Field popup → 撤回 (free)."""
     global _march_full_until
     e = energy(b)
     full = e is not None and e[0] >= e[1] - HUNT_COST
@@ -1043,9 +1083,9 @@ def recall_main(b):
     if not (full or radar):
         return
     to_world(b)
-    dalang = dalang_id()
-    mains = [c for c in march_cells(b) if c[3] and c[2] != dalang]
-    if not dalang and mains:                # 大郎's march not known: any gathering march may be his
+    ids = team_ids()
+    mains = [c for c in march_cells(b) if c[3] and c[2] not in ids.values()]
+    if not ids.get("dalang") and mains:     # 大郎's march not known: any gathering march may be his
         return log("gather: 大郎's march not known, 主力 not recalled")
     why = "体力 nearly full" if full else f"雷达储存任务数 {_radar_store[0]}/{_radar_store[1]}"
     for x, y, mid, _ in mains:
@@ -1064,30 +1104,40 @@ def recall_main(b):
 
 
 def gather(b):
-    """采集 on the world map with 大郎 (GATHER_HEROES): whenever his march is not out and a queue is free, the troops
-    that came home are merged (merge_home_troops) and he goes to a 金矿 field again: 搜索 → 资源田 → the lowest level
-    → 采集 → 一键上阵 → 出征. Runs before hunt every round, so hunting never takes his queue. Any other gathering
-    march is 主力's: recall_main calls it back. 设置's 自动采集 turns this off."""
-    global _gather_until
+    """采集 on the world map by the GATHER_TEAMS: 大郎 (GATHER_HEROES) to a 油田, and with 3 march queues or more
+    a 粮食 team (FOOD_HEROES) to a 农田 too. Gathering marches (the player's own included) take at most all queues
+    but one: that one stays for 主力's hunts. A team whose march is not out goes again as soon as a queue is free:
+    the troops that came home are merged first (merge_home_troops), then gather_one. Runs before hunt every round,
+    so hunting never takes their queues. Any other gathering march is 主力's: recall_main calls it back. 设置's
+    自动采集 turns this off."""
     recall_main(b)
-    if not b.on("gather") or time.time() < max(_gather_until, _march_full_until):
+    if not b.on("gather"):
         return
     if _radar_waiting:      # radar 攻击 gives commander exp (3 stars), gathering only resources
         return log("gather: a radar task waits for a march queue, not sending")
-    to_world(b)
-    dalang = dalang_id()
-    cells = march_cells(b)
-    out = march_out(b)
-    if dalang in {c[2] for c in cells} or out is None or out[0] >= out[1]:
+    teams = [t for t in GATHER_TEAMS if time.time() >= _gather_until.get(t[0], 0)]
+    if not teams:
         return
-    merge_home_troops(b)
-    before = {c[2] for c in march_cells(b)}
-    if gather_one(b, *GATHER_FIELD):
-        time.sleep(1.0)
-        new = [c[2] for c in march_cells(b) if c[2] not in before]
-        dalang_id(new[0] if new else "")
-    else:
-        _gather_until = time.time() + GATHER_RETRY
+    to_world(b)
+    for name, x, y, kind, heroes in teams:
+        out = march_out(b)
+        if out is None:
+            break
+        if name != "dalang" and out[1] < 3:
+            continue
+        cells = march_cells(b)
+        gathering = sum(1 for c in cells if c[3])
+        if team_ids().get(name) in {c[2] for c in cells} or out[0] >= out[1] or gathering >= out[1] - 1:
+            continue
+        merge_home_troops(b)
+        before = {c[2] for c in march_cells(b)}
+        if gather_one(b, x, y, kind, heroes):
+            time.sleep(1.0)
+            new = [c[2] for c in march_cells(b) if c[2] not in before]
+            set_team_id(name, new[0] if new else "")
+        else:
+            _gather_until[name] = time.time() + GATHER_RETRY
+        to_world(b)
     close_popups(b)
 
 
@@ -1128,8 +1178,9 @@ def merge_home_troops(b):
     return True
 
 
-def gather_one(b, x, y, kind):
-    """One gathering march to the nearest field of kind, from the world map. True when it went."""
+def gather_one(b, x, y, kind, names):
+    """One gathering march to the nearest field of kind, from the world map, led by the heroes in names. 大郎's goes
+    with 一键上阵, any other team with the weakest troops (weak_lineup). True when it went."""
     if not open_search(b, "toggle2", "资源田"):
         log("gather: search panel did not open")
         return False
@@ -1149,12 +1200,23 @@ def gather_one(b, x, y, kind):
         log(f"gather: {kind} march panel did not open ({tips(b)[:60]})")
         close_popups(b)
         return False
-    heroes = pick_heroes(b, GATHER_HEROES)
-    if not heroes:          # 大郎 is out (or on a dig): no other troops go gathering in his place
-        log(f"gather: {'/'.join(GATHER_HEROES)} not home, not sent")
+    heroes = pick_heroes(b, names)
+    if len(heroes) < len(names):    # one is out (or on a dig): the slot left would keep the last march's hero
+        log(f"gather: {'/'.join(n for n in names if n not in heroes)} not home, not sent")
         close_popups(b)
         return False
-    went = send_march(b)
+    if names == GATHER_HEROES:
+        went = send_march(b, guard=False)
+    else:
+        weak_lineup(b)
+        march = find(b, "win", text="出征")
+        went = bool(march) and safe(march) and "NBattleMain" not in press(b, march, wait=2.0)
+        if march_refused(b):
+            close_popups_until(b, "NBattleMain")    # the offer first: clear_lineup taps the lineup cells
+            went = False
+        if not went:
+            clear_lineup(b)
+            close_popups(b)
     log(f"gather: {kind} {'sent' if went else 'not sent'} with {heroes}")
     return went
 
@@ -1235,6 +1297,20 @@ def top_lineup(b):
     return battle_state(b)
 
 
+def weak_lineup(b):
+    """Fill the open NBattleMain with the weakest units in reserve, after taking off what is placed: a gathering
+    team that leaves 主力's strong units home."""
+    clear_lineup(b)
+    for _ in range(20):
+        st = battle_state(b)
+        seen = [u for u in st.get("reserve", []) if u["seen"]]
+        if st.get("full") or not seen:
+            return st
+        u = min(seen, key=lambda u: u["p"])
+        b.click(u["x"], u["y"], wait=0.6)
+    return battle_state(b)
+
+
 def clear_lineup(b):
     """Tap every placed unit of the open NBattleMain back into reserve: the panel will not close over a lineup.
     True when there was one."""
@@ -1252,6 +1328,7 @@ def hunt_march(b):
     """出征 on the open NBattleMain for a hunt, with top_lineup. No march when the game says 毫无胜算 or our total is under 90%
     of the enemy's (6 top units at 5.66M beat a 5.7M lv37). True when sent, 'weak' when held back, False otherwise."""
     pick_heroes(b, HUNT_HEROES)       # first: the heroes set how many units the march takes
+    guard_heroes(b)
     st = top_lineup(b)
     mine, foe = sum(u["p"] for u in st.get("mine", [])), sum(u["p"] for u in st.get("foe", []))
     if mine < 0.9 * foe or "毫无胜算" in st.get("tip", ""):
@@ -1291,6 +1368,7 @@ def auto_hunt_restart(b, energy):
         q, f = find(b, "win", name="quickArmyNode"), find(b, "win", name="button", text="战斗")
         if q and f:
             press(b, q, wait=1.0)
+            guard_heroes(b)
             press(b, f, wait=2.0)
             log("hunt: 自动打野 queue refilled with 一键上阵")
     if march_refused(b):
@@ -1987,12 +2065,18 @@ def close_popups_until(b, name):
 
 
 # bag items opened whenever the bag is: chests, diamond and food packs, recruit tickets. Not items that place something
-# (加油站, 空投支援 put a building or troops on the base), move the city or need a target. 金币砰砰宝箱 is kept: it
-# gives more gold at a higher commander level
-BAG_OPEN = re.compile(r"^(?!金币砰砰).*(箱|招募券|抽卡券)$|抽奖|^(钻石|粮食|石油)\d+K?$|^雷达任务$")
+# (加油站, 空投支援 put a building or troops on the base), move the city or need a target. 金币砰砰宝箱 only with
+# 设置's 开金币砰砰宝箱 (bag_wanted): it gives more at a higher commander level. 自选 chests other than 科技道具自选箱
+# (BAG_PICK) wait for the player: 自选兵种宝箱's choice window hung the step
+BAG_OPEN = re.compile(r"^科技道具自选箱$|^(?!.*自选)(.*(箱|招募券|抽卡券)$|.*抽奖|(钻石|粮食|石油)\d+K?$|雷达任务$)")
 # 科技道具自选箱 asks which of four chests: the unit whose 作战指挥所 tech (单位等级) is lowest, as hq_tech last read
 # it. Ties go to the first; with no reading yet (no unit_tech.json) the box waits for hq_tech
 BAG_PICK = {"320000": "陆军科技宝箱", "321000": "海军科技宝箱", "322000": "空军科技宝箱"}
+COIN_BOX = "金币砰砰宝箱"
+
+
+def bag_wanted(b, name):
+    return bool(BAG_OPEN.search(name)) and (name != COIN_BOX or b.on("coin_box"))
 UNIT_TECH_FILE = os.path.join(D, "unit_tech.json")     # kept over restarts: the bag step runs before hq_tech
 try:
     unit_tech = json.load(open(UNIT_TECH_FILE))         # tech id -> level, from the 作战指挥所 panel
@@ -2137,7 +2221,7 @@ def use_bag_items(b):
         everything = bag_items(b)
         # a known name says whether to use it; an unknown item is tapped once to learn its name
         wanted = [i for i in everything if (n := names.get(i["id"])) is None and i["id"] not in tapped
-                  or n and n not in done and BAG_OPEN.search(n) and opened.count(n) < 10]
+                  or n and n not in done and bag_wanted(b, n) and opened.count(n) < 10]
         if not wanted:
             break
         for i in [i for i in wanted if i["in"]]:
@@ -2152,7 +2236,7 @@ def use_bag_items(b):
                 name = bag_selected(b)
             if name:
                 names[i["id"]] = name
-            if name and name not in done and BAG_OPEN.search(name) and opened.count(name) < 10:
+            if name and name not in done and bag_wanted(b, name) and opened.count(name) < 10:
                 found, count = name, int(i["n"] or 0)
                 break
             done.add(name)
@@ -3027,6 +3111,7 @@ def radar_tasks(b, max_tasks):
             dep = find(b, "win", text="一键上阵")
             if dep:
                 press(b, dep, wait=0.6)
+            guard_heroes(b)
             go = find(b, "win", text="出征")
             if go and safe(go):
                 press(b, go, wait=1.0)

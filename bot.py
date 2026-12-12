@@ -46,6 +46,8 @@ DIAMOND_JS = """(() => { const n = cc.find('UICanvas/MainUIWrapper');
   return l ? l.string.replace(/,/g, '') : null; })()"""
 CYCLE_REST = 600        # seconds between two rounds; the page's 立即执行全流程 starts one at once
 STEP_SECONDS = 180      # one step may not run longer than this
+STUCK_RELOAD = 2        # rounds in a row that cannot get back to base before the game page is reloaded
+GAME_LOAD_SECONDS = 120
 
 # names of "act:kind" jobs, shown in the page (BUTTON_JS) and in the notification when a job ends
 JOB_ACT_NAMES = {"merge": "合并", "build": "造8合1", "build4": "造4合1", "merge2": "合并两次", "train": "全部生产",
@@ -61,7 +63,7 @@ def job_label(job):
 
 # 设置 panel switches: (key, text, default); Bot.on reads them
 CFG_SWITCHES = [("train", "自动造兵", True), ("rts", "自动刷精英挑战上一关", True), ("hunt", "自动打同级黑暗军团", False), ("donate", "联盟捐金币", True),
-                ("gather", "自动采集", True)]
+                ("gather", "自动采集", True), ("coin_box", "开金币砰砰宝箱", False)]
 # 设置 panel rows: (key, text, default, min, max); tools.setting reads the values the page stores under these keys
 CFG_ROWS = [("金矿", "金矿最少", 10, 1, 99), ("兵工厂", "兵工厂最高级最少", 4, 1, 16), ("造船厂", "造船厂最高级最少", 4, 1, 16),
             ("飞机厂", "飞机厂最高级最少", 4, 1, 16),
@@ -385,7 +387,10 @@ class Bot:
     def cycle(self):
         import scene, tools
         if not scene.close_popups(self):
-            return
+            self.stuck = getattr(self, "stuck", 0) + 1
+            if self.stuck < STUCK_RELOAD or not self.reload_game():
+                return
+        self.stuck = 0
         self.step_times, t0 = [], time.time()
         # first thing after a start, then hourly; one more step's time past the budget for the closing train_all
         self.run_step("expand", self.expand, seconds=tools.EXPAND_BUDGET + STEP_SECONDS)
@@ -400,6 +405,25 @@ class Bot:
                           else tools.MERGE_REFILL_BUDGET + STEP_SECONDS if name == "merge" else STEP_SECONDS)
         slow = ", ".join(f"{n} {t}s" for n, t in self.step_times if t >= 3)
         log(f"round: {round(time.time() - t0)}s ({slow})")
+
+    def reload_game(self):
+        """A window close_popups cannot shut (CSMainUIPanel held the bot from 03:59 to 08:05 one night): reload the
+        game page and wait for the home island. True when the round can go on."""
+        import scene
+        log(f"recover: not at base {self.stuck} rounds in a row, reloading the game")
+        self.stuck = 0
+        self.p.call("Page.reload")
+        end = time.time() + GAME_LOAD_SECONDS
+        while time.time() < end:
+            time.sleep(5)
+            try:
+                if scene.on_home_island(scene.read(self)):
+                    break
+            except Exception:       # the page is still loading: no cc yet
+                pass
+        ok = scene.close_popups(self)
+        log(f"recover: game reloaded, {'at base' if ok else 'still not at base'}")
+        return ok
 
     def show_next(self, at=None, full=False):
         """The page's 下一轮 countdown: at is when the next round starts; None while one runs."""
