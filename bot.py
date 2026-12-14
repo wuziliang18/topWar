@@ -51,7 +51,7 @@ GAME_LOAD_SECONDS = 120
 
 # names of "act:kind" jobs, shown in the page (BUTTON_JS) and in the notification when a job ends
 JOB_ACT_NAMES = {"merge": "合并", "build": "造8合1", "build4": "造4合1", "merge2": "合并两次", "train": "全部生产", "one": "造兵",
-                 "clean": "合并整理", "expand": "扩建",
+                 "clean": "合并整理", "expand": "扩建", "fill": "补齐",
                  "latest": "最新关", "prev": "上一关"}
 JOB_KIND_NAMES = {"all": "全部兵种", "island": "全岛", "rts": "精英挑战"}
 

@@ -2159,14 +2159,6 @@ ADVENTURE_EVERY = 1800
 _adventure_last = 0.0
 
 
-SKILL_READY_JS = """(i => {
-  // 秘密武器's skill i (1 智能训练, 2 援军定位, 3 中枢壁垒): ready when its cooldown node is down. The node keeps
-  // counting while the skill row is folded away
-  const n = cc.find('Canvas/HomeMap/BuildingUINode/BtnSecretWeapon/skillnode/skill/layout/' + i);
-  return n ? !n.getChildByName('cdnode').active : null;
-})"""
-
-
 SKILL_CD_JS = """(i => {
   // seconds until 秘密武器's skill i is off cooldown, from PlayerSkillController (the bubble's cdnode is only
   // refreshed while the row is unfolded: it read ready right after 中枢壁垒 was used). null when locked
@@ -2177,10 +2169,13 @@ SKILL_CD_JS = """(i => {
 
 
 def skill_ready(b, i):
-    """Skill i can be used. 援军定位 (2) holds up to 3 charges, so its cooldown is the next charge's: the bubble's
-    cdnode, shown while no charge is left, tells it; 1 and 3 go by the game data."""
+    """Skill i can be used. 援军定位 (2) holds up to 3 charges: the game's own count (getSkillUseEnableNum). The
+    bubble's cdnode is not used: it is refreshed only while the row is unfolded, and read 'none left' for 8 hours
+    with a charge waiting. 1 and 3 go by the game data."""
     if i == 2:
-        return b.p.call("Runtime.evaluate", expression=f"{SKILL_READY_JS}({i})", returnByValue=True)["result"].get("value") is True
+        n = b.p.call("Runtime.evaluate", expression="__require('PlayerSkillController').default.getInstance().getSkillUseEnableNum(2)",
+                     returnByValue=True)["result"].get("value")
+        return isinstance(n, int) and n > 0
     v = b.p.call("Runtime.evaluate", expression=f"{SKILL_CD_JS}({i})", returnByValue=True)["result"].get("value")
     return v is not None and v <= 0
 

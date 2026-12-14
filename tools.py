@@ -688,13 +688,13 @@ PRUNE_GAP = 3       # a lone one is deleted only this many levels or more under 
 
 
 def prune_singles(b, kind):
-    """Delete a 金矿 alone on a level under the one a 4-into-1 batch comes out at: nothing can ever pair with it
-    (a batch that failed half way leaves such), and PRUNE_GAP or more under the best. Only while the kind keeps its
-    minimum (设置) without it."""
+    """Delete a 金矿 alone on a level under the build level (a 4-into-1 batch's less 2): nothing can ever pair with
+    it, and PRUNE_GAP or more under the best. One at or above the build level is raised by fill_single instead.
+    Only while the kind keeps its minimum (设置) without it."""
     items = buildings(b, kind)
     count = Counter(i["level"] for i in items)
     top = max(count, default=0)
-    lone = [i for i in items if count[i["level"]] == 1 and i["level"] < built_level(kind)
+    lone = [i for i in items if count[i["level"]] == 1 and i["level"] < new_level(kind)
             and i["level"] <= top - PRUNE_GAP and free(kind, i)]
     gone = 0
     for i in sorted(lone, key=lambda i: i["level"]):
@@ -702,7 +702,7 @@ def prune_singles(b, kind):
             break
         gone += delete_building(b, kind, i)
     if lone:
-        log(f"tools: prune {kind}: deleted {gone} of {[i['level'] for i in lone]}, a batch comes out at lv{built_level(kind)}")
+        log(f"tools: prune {kind}: deleted {gone} of {[i['level'] for i in lone]}, new ones are built at lv{new_level(kind)}")
     return gone
 
 
@@ -768,8 +768,8 @@ def clean(b, kind):
 
 
 def built_level(kind, lv=None):
-    """Level a 4-into-1 batch of kind ends at, kept in merge_caps.json as "4合1:<kind>"; learnt at the first try
-    and refreshed by every batch (it rises with tech)."""
+    """Level a 4-into-1 batch of kind ends at, kept in merge_caps.json as "4合1:<kind>"; learnt from the level
+    fill_single's new ones stand at, plus their two merges, at every batch (it rises with tech)."""
     caps = load_caps()
     if lv is None:
         return caps.get("4合1:" + kind, 0)
@@ -777,9 +777,16 @@ def built_level(kind, lv=None):
     json.dump(caps, open(CAPS, "w"), ensure_ascii=False)
 
 
+def new_level(kind):
+    """Level a freshly built one of kind stands at: a 4-into-1 batch's (built_level) less its two merges."""
+    return built_level(kind) - 2
+
+
 def fill_single(b, kind, rounds=3):
-    """A building alone on a level under the kind's best: build 4-into-1 batches until one of them reaches its
-    level, then merge the two. Skipped when a batch already comes out above it."""
+    """A building alone on a level under the kind's best: build batches until one of them reaches its level, then
+    merge the two. A batch is 4-into-1; one just above the build level takes a smaller one (2 into 1 for one
+    level up), so a lone one left by the last batch is raised too (the player: merge it, never delete it).
+    Skipped when it is under the build level itself."""
     for _ in range(rounds):
         items = buildings(b, kind)
         count = Counter(i["level"] for i in items)
@@ -788,8 +795,8 @@ def fill_single(b, kind, rounds=3):
                    for lv in sorted(lv for lv, n in count.items() if n == 1 and lv < top)]
         lone = None
         for i in singles:               # one that cannot be filled is skipped, the higher ones are still tried
-            if built_level(kind) > i["level"]:
-                log(f"tools: {kind} lv{i['level']} alone: a 4-into-1 batch comes out at lv{built_level(kind)}, cannot pair it")
+            if new_level(kind) > i["level"]:
+                log(f"tools: {kind} lv{i['level']} alone: under the build level lv{new_level(kind)}, cannot pair it")
             elif not free(kind, i):
                 log(f"tools: {kind} lv{i['level']} alone but training, not filling it now")
             else:
@@ -798,14 +805,16 @@ def fill_single(b, kind, rounds=3):
         if not lone:
             return
         lv, lone = lone["level"], lone["id"]
+        n = min(4, 2 ** (lv - new_level(kind)))     # 2**k new ones merge into one k levels up
         mine = set()
         for _ in range(4):
-            new = build_batch(b, kind, 4)
+            new = build_batch(b, kind, n)
             if not new:
                 return
+            made = min((i["level"] for i in buildings(b, kind) if i["id"] in new), default=None)
+            if made is not None and made != new_level(kind):       # tech raised it: n is worked out from it
+                built_level(kind, made + 2)
             merge_kind(b, kind, only=new)
-            if len(new) == 1:
-                built_level(kind, next(i["level"] for i in buildings(b, kind) if i["id"] in new))
             mine |= new
             merge_kind(b, kind, only=mine)
             got = [i for i in buildings(b, kind) if i["id"] in mine]
@@ -827,23 +836,15 @@ def merge_troops(b, kinds):
 
 
 def merge_building(b, kind):
-    merge_kind(b, kind)
-    fill_single(b, kind)
-    if make_even(b, kind):
-        fill_single(b, kind)            # the new one is raised to the kind's best level
-
-
-def make_even(b, kind):
-    """An odd count gets one more: a 4-into-1 batch. True when it added exactly one. Factories are not added to: they
-    are only added to while fewer than their minimum (设置) stand on their best level (upgrade_kind)."""
-    if kind in TRAINS or len(buildings(b, kind)) % 2 == 0:
-        return False
-    new = build_batch(b, kind, 4)
-    if not new:
-        return False
-    merge_kind(b, kind, only=new)
-    log(f"tools: {kind} count was odd, added {len(new)}")
-    return len(new) == 1
+    """Merge pairs and raise every lone lower one (fill_single) until all stand on the best level or nothing
+    changes: no single is left under it (the player). An odd count on the best level stays: nothing is added."""
+    for _ in range(12):
+        before = sorted(i["level"] for i in buildings(b, kind))
+        merge_kind(b, kind)
+        fill_single(b, kind, rounds=1)
+        after = sorted(i["level"] for i in buildings(b, kind))
+        if after == before or not after or after[0] == after[-1]:
+            break
 
 
 BUILD_JS = """(() => {
@@ -1007,7 +1008,7 @@ def mines_ready(b, levels=None):
 
 
 def upgrade_kind(b, kind, end):
-    """Merge a kind's pairs, raise the lone lower ones with 4-into-1 batches and add new ones, until each kind has
+    """Merge a kind's pairs, raise the lone lower ones (fill_single) and add 4-into-1 batches, until each kind has
     its minimum on its best level (设置; 金矿: mines_ready); or nothing changes. Until 金矿 are done (mines_ready),
     factories only merge: nothing is built or deleted.
     Then the lone ones PRUNE_GAP or more under the best level are deleted (prune_factories, prune_singles). Busy
@@ -1076,6 +1077,7 @@ JOBS.update({f"build:{k}": (lambda b, k=k: build_kind(b, k)) for k in BUILDABLE}
 JOBS["train:all"] = train_all
 JOBS.update({f"one:{k}": (lambda b, k=k: train_top(b, k)) for k in FACTORY.values()})
 JOBS["expand:island"] = expand
+JOBS["fill:金矿"] = lambda b: upgrade_kind(b, "金矿", time.time() + 3600)   # 金矿 only, up to 设置 on their best level
 JOBS["latest:rts"] = lambda b: scene.rts_play(b, "latest")
 JOBS["prev:rts"] = lambda b: scene.rts_play(b, "prev")
 JOBS.update({f"build4:{k}": (lambda b, k=k: build_kind(b, k, rounds=1)) for k in BUILDABLE})    # 4 into 1
