@@ -1016,7 +1016,7 @@ def march_refused(b):
 # heroes for a march, slot by slot; a name not in the picker (out on a march or a dig) is skipped. 琪琪: 体力 -2 and
 # attack +40% on 黑暗军团. 夜莺, 石太郎: 采集速度. MINE_KEEP are kept off 次元矿洞 digs so they are home for these.
 GATHER_HEROES = ("夜莺", "石太郎")
-FOOD_HEROES = ("欧尼尔", "鲍勃")     # low power, in no lineup: the 粮食 team
+FOOD_HEROES = ("凯特库里", "鲍勃")   # in no lineup: the 粮食 team; 凯特库里: 采集速度 (争分夺秒)
 HUNT_HEROES = ("琪琪",)
 MINE_KEEP = GATHER_HEROES + FOOD_HEROES + HUNT_HEROES
 HERO_PICK_JS = r"""((names) => {
@@ -3470,15 +3470,26 @@ def map_order_watch(b):
             log(f"alliance: NEW MAP ORDER: {m.group(1)}")
 
 
+ASK_PICK_JS = """(() => {
+  // the 请求帮助 item picked in AllianceHelpSelectPanel_New (_CurrItemId → ALLIANCE_HELP row): help_type 2 is 金币
+  const C = cc.js._registeredClassNames['AllianceHelpSelectPanel_New'];
+  const c = C && cc.director.getScene().getComponentsInChildren(C).find(x => x.node.activeInHierarchy);
+  if (!c || !c._CurrItemId) return null;
+  const T = __require('TableManager').TABLE, N = __require('TableName').TableName;
+  const r = T.getTableDataById(N.ALLIANCE_HELP, String(c._CurrItemId)) || {};
+  return r.help_type || null;
+})()"""
+
+
 def ask_help(b):
-    """联盟帮助's 请求帮助 (one request open at a time, 10 a day): pick 核心建筑设计图 and send. The choice shows only as
-    the question 「您要请求盟友支援14个核心建筑设计图么?」 once an item is tapped."""
+    """联盟帮助's 请求帮助 (one request open at a time, 10 a day): pick 金币 and send. Tapping an item picks it; the
+    pick is read from the panel (ASK_PICK_JS), the 金币 item has no question tip to read."""
     r = find(b, "win", name="btnAskHelp")
     if not r or "AllianceHelpSelectPanel_New" not in press(b, r, wait=1.5):
         return False
     for i in [i for i in buttons(b, "win") if i["name"] == "PropItem"]:
         b.click(i["x"], i["y"], wait=0.6)
-        if "核心建筑设计图么" in tips(b):
+        if b.p.call("Runtime.evaluate", expression=ASK_PICK_JS, returnByValue=True)["result"].get("value") == 2:
             d = find(b, "win", name="dazaoBtn")
             return bool(d) and "AllianceHelpSelectPanel_New" not in press(b, d, wait=1.5)
     close_popups_until(b, "AllianceHelpPanel_New2")
@@ -3516,7 +3527,7 @@ def alliance(b):
             close_popups_until(b, "AllianceHelpPanel_New2")
             done.append("领取奖励")
         if card == "联盟帮助" and ask_help(b):
-            done.append("请求帮助 核心建筑设计图")
+            done.append("请求帮助 金币")
         rare = find(b, "win", name="toggle2", text="稀有礼物") if card == "联盟礼物" else None
         if rare:        # 稀有礼物, other members' gift-pack purchases: free to take, on their own tab
             press(b, rare, wait=1.0)

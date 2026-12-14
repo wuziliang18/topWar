@@ -212,6 +212,7 @@ FREE_TRAIN_JS = """(() => {
   let D = null; for (const n of ['GameData', 'DataCenter', 'DATA']) { try { const x = __require(n); if (x.DATA) { D = x.DATA; break; } } catch (e) {} }
   return D ? D.UserData.getFreeArmyBuildAmt() : null;
 })()"""
+SMART_DRY = 2              # a kind is dropped after this many of its factories in a row made nothing
 SMART_WINDOW = 110          # seconds of the skill's 2 minutes spent training; the rest is slack for the last tap
 
 
@@ -277,10 +278,9 @@ def train_top(b, kind):
 
 
 def smart_kinds(tops):
-    """The kinds to train in, from each kind's best factory level: tanks first, then the others by level; a kind whose
-    best level is below every other kind's is left out (the player: a low level costs as much time and room)."""
-    low = [k for k in tops if all(tops[k] < v for o, v in tops.items() if o != k)]
-    return [k for k in sorted(tops, key=lambda k: (k != FACTORY["战车"], -tops[k])) if tops[k] and k not in low]
+    """The kinds to train in, every kind that has a factory: tanks first, then ships (the sea has room for them),
+    planes last (their store fills first). A kind that makes nothing is dropped after SMART_DRY factories."""
+    return [FACTORY[k] for k in ("战车", "船", "飞机") if tops[FACTORY[k]]]
 
 
 def smart_train(b):
@@ -318,12 +318,17 @@ def smart_train(b):
     for kind in smart_kinds(tops):
         fs = buildings(b, kind)
         top = tops[kind]
+        dry = 0                 # factories in a row whose taps made nothing: the kind's store and tiles are full
         for f in sorted((i for i in fs if i["level"] == top), key=lambda i: not i["idle"]):
             if time.time() >= end or (seen and free_trains(b) <= 0):
+                break
+            if dry >= SMART_DRY:
+                log(f"smart train: {kind} made nothing on {dry} factories, next kind")
                 break
             btn = train_button(b, kind, f)
             if not btn:
                 continue
+            before = made[kind]
             misses = 0
             while time.time() < end and misses < 3:
                 left = free_trains(b)
@@ -341,6 +346,7 @@ def smart_train(b):
                     continue
                 misses += 1                 # no tile or store room, short of gold, a popup, or the count not yet up
                 log(f"smart train: {kind} lv{top} tap used nothing ({misses}): {scene.tips(b)[:60]!r}")
+            dry = dry + 1 if made[kind] == before else 0
     b.close_popups()
     log(f"smart train: made {dict(made)} at once, {free_trains(b)} free left")
     if made:
