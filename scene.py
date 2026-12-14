@@ -1016,6 +1016,7 @@ def march_refused(b):
 # heroes for a march, slot by slot; a name not in the picker (out on a march or a dig) is skipped. 琪琪: 体力 -2 and
 # attack +40% on 黑暗军团. 夜莺, 石太郎: 采集速度. MINE_KEEP are kept off 次元矿洞 digs so they are home for these.
 GATHER_HEROES = ("夜莺", "石太郎")
+GOLD_HEROES = ("西蒙", "韦德")       # the 金矿 team, both 金币采集速度: not locked, any other march may take them (the player)
 FOOD_HEROES = ("凯特库里", "鲍勃")   # in no lineup: the 粮食 team; 凯特库里: 采集速度 (争分夺秒)
 HUNT_HEROES = ("琪琪",)
 MINE_KEEP = GATHER_HEROES + FOOD_HEROES + HUNT_HEROES
@@ -1179,14 +1180,18 @@ def open_search(b, toggle, text):
 _radar_waiting = False      # a radar 攻击 task found every queue out: gather leaves the next free queue to it
 _radar_store = None         # (雷达储存任务数, its cap) at the last radar read
 RADAR_STORE_FULL = 3        # 储存任务数 this close to its cap counts as full: 主力 comes home for the radar
-# a card of the 资源田 tab, not a button in the scene: 金矿 (667, 534), 油田 (804, 534), 农田 (941, 534). The player
-# sends 金矿 marches by hand
+# a card of the 资源田 tab, not a button in the scene: 金矿 (667, 534), 油田 (804, 534), 农田 (941, 534)
 OIL_FIELD = (804, 534, "石油")
-FOOD_FIELD = (941, 534, "粮食")
-# the gathering teams, in order: (name, 资源田 card x, y, kind, heroes). 大郎 always; 粮食 only with 3 march queues or
-# more, one queue then staying free for 主力's hunts. A team's heroes not home: it does not go (no one else in their
-# place). The 粮食 team takes the weakest troops home (weak_lineup), so 主力's stay for hunting
-GATHER_TEAMS = (("dalang", *OIL_FIELD, GATHER_HEROES), ("food", *FOOD_FIELD, FOOD_HEROES))
+GOLD_FIELD = (667, 534, "金矿")
+# the gathering teams, in order: (name, 资源田 card x, y, kind, heroes). 大郎 always; the 粮食 team (to a 金矿) and
+# the 金矿 team only with 3 march queues or more. 大郎 and the 粮食 team (CAPPED_TEAMS) leave one queue free for
+# 主力's hunts. A team's heroes not home: it does not go (no one else in their place). The 粮食 and 金矿 teams take
+# the weakest troops home (weak_lineup), so 主力's stay for hunting.
+# The 金矿 team takes a queue only when it is idle (spare): recall_reason is None; recall_main calls it back like
+# 主力's. It is not counted in the gathering cap
+GATHER_TEAMS = (("dalang", *OIL_FIELD, GATHER_HEROES), ("food", *GOLD_FIELD, FOOD_HEROES),
+                ("gold", *GOLD_FIELD, GOLD_HEROES))
+CAPPED_TEAMS = ("dalang", "food")
 GATHER_RETRY = 600          # a team's heroes not home or no field found: it tries again after this long
 _gather_until = {}          # team name: when it tries again
 GATHER_FILE = os.path.join(D, "gather.json")    # {team name: marchId of its march}: kept over restarts
@@ -1243,22 +1248,34 @@ def tap_middle(b):
     b.click(round(r["left"] + r["width"] / 2), round(r["top"] + r["height"] / 2), wait=1.5)
 
 
-def recall_main(b):
-    """主力 out gathering (a gathering march that none of the GATHER_TEAMS sent (team_ids), the player's own
-    included) comes home once 体力 is one hunt short of its cap or the radar's 储存任务数 is nearly full. Its
-    gathered load comes home with it. Field popup → 撤回 (free)."""
-    global _march_full_until
+RECALL_ENERGY = 0.8
+
+
+def recall_reason(b):
+    """Why gathering marches other than 大郎's and the 粮食 team's come home now, or None: 体力 at RECALL_ENERGY of its
+    cap (the player: not called back too often), the radar's 储存任务数 nearly full, or the 联盟机甲 hours (the reset to the droid's end, every day)."""
     e = energy(b)
-    full = e is not None and e[0] >= e[1] - HUNT_COST
-    radar = _radar_store is not None and _radar_store[0] >= _radar_store[1] - RADAR_STORE_FULL
-    if not (full or radar):
+    if e is not None and e[0] >= e[1] * RECALL_ENERGY:
+        return f"体力 {e[0]}/{e[1]}"
+    if _radar_store is not None and _radar_store[0] >= _radar_store[1] - RADAR_STORE_FULL:
+        return f"雷达储存任务数 {_radar_store[0]}/{_radar_store[1]}"
+    if droid_time(b):
+        return "联盟机甲 time"
+    return None
+
+
+def recall_main(b):
+    """Gathering marches other than CAPPED_TEAMS' (team_ids: the 金矿 team's, the player's own) come home for
+    recall_reason. Their gathered load comes home with them. Field popup → 撤回 (free)."""
+    global _march_full_until
+    why = recall_reason(b)
+    if not why:
         return
     to_world(b)
     ids = team_ids()
-    mains = [c for c in march_cells(b) if c[3] and c[2] not in ids.values()]
+    mains = [c for c in march_cells(b) if c[3] and c[2] not in {ids.get(t) for t in CAPPED_TEAMS}]
     if not ids.get("dalang") and mains:     # 大郎's march not known: any gathering march may be his
         return log("gather: 大郎's march not known, 主力 not recalled")
-    why = "体力 nearly full" if full else f"雷达储存任务数 {_radar_store[0]}/{_radar_store[1]}"
     for x, y, mid, _ in mains:
         b.click(x, y, wait=1.5)             # the camera centres on the march
         tap_middle(b)
@@ -1266,7 +1283,7 @@ def recall_main(b):
         if back and "采集量" in tips(b):
             press(b, back, wait=1.5)
             _march_full_until = 0.0
-            log(f"gather: recalled 主力 ({why})")
+            log(f"gather: recalled {'the 金矿 team' if mid == ids.get('gold') else '主力'} ({why})")
         close_popups(b)
         to_world(b)
     close_popups(b)
@@ -1313,7 +1330,7 @@ def library_open(b):
 def gather_library(b, names, lib):
     """The team in names to the 资料库 lib (library_open): on the world map the camera is dragged until its tile is
     on screen (LIBRARY_SPOT_JS), the tile tapped → 采集 → + (btnAdd) → march_team. True when it went, False when the
-    team did not go from it, None when it was not reached: gather sends the team to a 农田 then."""
+    team did not go from it, None when it was not reached: gather sends the team to a 金矿 then."""
     import tools
     x, y, _, name = lib
     close_popups(b)
@@ -1412,12 +1429,13 @@ def castle_cos(b):
 
 def gather(b):
     """采集 on the world map by the GATHER_TEAMS: 大郎 (GATHER_HEROES) to a 油田, and with 3 march queues or more
-    a 粮食 team (FOOD_HEROES) to a 农田 too, or to an alliance 资料库 while one is open (library_open).
-    Gathering marches (the player's own included) take at most all queues but one: that one stays for 主力's hunts.
+    a 粮食 team (FOOD_HEROES) to a 金矿 too, or to an alliance 资料库 while one is open (library_open), and the
+    金矿 team (GOLD_HEROES) to a 金矿 while recall_reason is None.
+    大郎's and the 粮食 team's marches (CAPPED_TEAMS) take at most all queues but one: that one stays for 主力's hunts.
     A team whose march is not out goes again as soon as a queue is free: the troops that came home are merged first
     (merge_home_troops), then gather_one or gather_library. Runs before hunt every round,
-    so hunting never takes their queues. Any other gathering march is 主力's: recall_main calls it back. 设置's
-    自动采集 turns this off."""
+    so hunting never takes their queues. Any other gathering march (the 金矿 team's, the player's own) recall_main
+    calls back. 设置's 自动采集 turns this off."""
     recall_main(b)
     if not b.on("gather"):
         return
@@ -1436,11 +1454,20 @@ def gather(b):
         if name != "dalang" and out[1] < 3:
             continue
         cells = march_cells(b)
-        gathering = sum(1 for c in cells if c[3])
-        if team_ids().get(name) in {c[2] for c in cells} or out[0] >= out[1] or gathering >= out[1] - 1:
+        ids = team_ids()
+        gathering = sum(1 for c in cells if c[3] and c[2] in {ids.get(t) for t in CAPPED_TEAMS})
+        if ids.get(name) in {c[2] for c in cells} or out[0] >= out[1]:
+            continue
+        if name in CAPPED_TEAMS and gathering >= out[1] - 1:
+            continue
+        if name == "gold" and recall_reason(b):
             continue
         merge_home_troops(b)
         before = {c[2] for c in march_cells(b)}
+        if name == "gold":      # a team that came home may have taken the last queue
+            out = march_out(b)
+            if out is None or out[0] >= out[1]:
+                continue
         lib = name == "food" and library_open(b)
         went = gather_library(b, heroes, lib) if lib else None
         if went is None:        # no 资料库 open, or not reached: the field
@@ -1733,8 +1760,7 @@ def hunt(b):
         return
     if _radar_waiting:      # a radar 攻击 task gets the next free queue first, as in gather
         return log("hunt: a radar task waits for a march queue, not sending")
-    t = b.p.call("Runtime.evaluate", expression=DROID_JS, returnByValue=True)["result"].get("value")
-    if t is not None and 0 <= t <= 2400:    # every day from the reset to the droid's end: queues kept free for it
+    if droid_time(b):       # queues kept free for its rally
         return log("hunt: 联盟机甲 time, queues kept for its rally")
     # the game's own 自动打野 spends the same 体力 on the same monsters: while its time lasts the 体力 is its own,
     # and once 体力 is back a stopped queue is sent out again (the player set it up, whatever 设置 says)
@@ -3713,3 +3739,9 @@ DROID_JS = """(() => {
   let D = null; for (const n of ['GameData', 'DataCenter', 'DATA']) { try { const x = __require(n); if (x.DATA) { D = x.DATA; break; } } catch (e) {} }
   return D ? D.getLocalTime() - D.UserData._systemZeroTime : null;
 })()"""
+
+
+def droid_time(b):
+    """Every day from the reset to the droid's end (DROID_JS): the 联盟机甲 hours."""
+    t = b.p.call("Runtime.evaluate", expression=DROID_JS, returnByValue=True)["result"].get("value")
+    return t is not None and 0 <= t <= 2400
