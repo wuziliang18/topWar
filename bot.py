@@ -50,7 +50,7 @@ STUCK_RELOAD = 2        # rounds in a row that cannot get back to base before th
 GAME_LOAD_SECONDS = 120
 
 # names of "act:kind" jobs, shown in the page (BUTTON_JS) and in the notification when a job ends
-JOB_ACT_NAMES = {"merge": "合并", "build": "造8合1", "build4": "造4合1", "merge2": "合并两次", "train": "全部生产",
+JOB_ACT_NAMES = {"merge": "合并", "build": "造8合1", "build4": "造4合1", "merge2": "合并两次", "train": "全部生产", "one": "造兵",
                  "clean": "合并整理", "expand": "扩建",
                  "latest": "最新关", "prev": "上一关"}
 JOB_KIND_NAMES = {"all": "全部兵种", "island": "全岛", "rts": "精英挑战"}
@@ -113,14 +113,14 @@ BUTTON_JS = r"""
   wrap.style.cssText = 'position:relative';
   wrap.appendChild(menuBtn); wrap.appendChild(menu); jobs.appendChild(wrap);
   const NAMES = __JOB_ACT_NAMES__, KIND_NAMES = __JOB_KIND_NAMES__;
-  for (const [kind, acts] of [['金矿', 'mb'], ['兵工厂', 'mb'], ['造船厂', 'mb'], ['飞机厂', 'mb'], ['战车', 'm'], ['船', 'm'], ['飞机', 'm'], ['all', 'mct'], ['island', 'e'], ['rts', 'lp']]) {
+  for (const [kind, acts] of [['金矿', 'mb'], ['兵工厂', 'mbo'], ['造船厂', 'mbo'], ['飞机厂', 'mbo'], ['战车', 'm'], ['船', 'm'], ['飞机', 'm'], ['all', 'mct'], ['island', 'e'], ['rts', 'lp']]) {
     const row = document.createElement('div');
     row.style.cssText = 'display:flex;gap:6px;align-items:center';
     const name = document.createElement('span');
     name.textContent = KIND_NAMES[kind] || kind;
     name.style.cssText = 'font:bold 13px sans-serif;color:#333;width:48px';
     row.appendChild(name);
-    for (const act of ['merge', 'build', 'clean', 'train', 'expand', 'latest', 'prev']) {
+    for (const act of ['merge', 'build', 'one', 'clean', 'train', 'expand', 'latest', 'prev']) {
       if (!acts.includes(act[0])) continue;
       const j = document.createElement('button');
       j.textContent = NAMES[act];
@@ -311,9 +311,9 @@ class Bot:
            " window.__twbotJobNow = %s" % json.dumps(job))
         self.in_job, self.job = True, ""
         self.deadline = None
-        result = "完成"
+        result, note = "完成", None
         try:
-            tools.run(self, job)
+            note = tools.run(self, job)
         except Paused:
             log(f"tools: {job} stopped from the page")
             result = "已停止"
@@ -322,10 +322,12 @@ class Bot:
             result = "出错"
         finally:
             self.in_job = False
+            if isinstance(note, str):
+                result += f"，{note}"
             msg = f"{result}：{job_label(job)}"
             js("window.__twbotJobNow = ''; localStorage.removeItem('twbot_job_stop');"
                " window.__twbotJobDone = {t: Date.now(), ok: %s, result: %s, job: %s}"
-               % ("true" if result == "完成" else "false", json.dumps(result), json.dumps(job)))
+               % ("true" if result.startswith("完成") else "false", json.dumps(result), json.dumps(job)))
             notify(msg, "Top War 建筑工具")
 
     def click(self, x, y, wait=1.0):

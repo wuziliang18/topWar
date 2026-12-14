@@ -250,6 +250,32 @@ def train_capped(b):
     log(f"smart train: queued one each in capped factories {dict(queued)}")
 
 
+def train_top(b, kind):
+    """The page's 造兵 for one factory kind: one unit in every idle factory on the kind's best level now (the player:
+    a busy one or a lower one is left alone, so ten at the top with seven training queue three). Returns the note the
+    page shows when the job ends."""
+    fs = buildings(b, kind)
+    top = max((f["level"] for f in fs), default=0)
+    idle = [i for i in fs if i["level"] == top and i["idle"]]
+    pressed = set()
+    for f in idle:
+        btn = train_button(b, kind, f)
+        if btn:
+            b.click(*btn, wait=0.8)
+            pressed.add(f["id"])
+    b.close_popups()
+    # count by data, not presses: a press short of gold (or on a popup) queues nothing
+    queued = 0
+    for _ in range(6):                  # the last press waits for the server's answer
+        queued = sum(f["id"] in pressed and not f["idle"] for f in buildings(b, kind))
+        if queued >= len(pressed):
+            break
+        time.sleep(0.25)
+    at_top = sum(f["level"] == top for f in fs)
+    log(f"tools: train {kind}: queued {queued} of {len(idle)} idle, {at_top} at lv{top}")
+    return f"造了 {queued} 个（{top} 级 {at_top} 座，空闲 {len(idle)} 座）"
+
+
 def smart_kinds(tops):
     """The kinds to train in, from each kind's best factory level: tanks first, then the others by level; a kind whose
     best level is below every other kind's is left out (the player: a low level costs as much time and room)."""
@@ -1048,6 +1074,7 @@ JOBS["clean:all"] = lambda b: merge_troops(b, tuple(FACTORY))
 JOBS["merge:all"] = merge_all
 JOBS.update({f"build:{k}": (lambda b, k=k: build_kind(b, k)) for k in BUILDABLE})
 JOBS["train:all"] = train_all
+JOBS.update({f"one:{k}": (lambda b, k=k: train_top(b, k)) for k in FACTORY.values()})
 JOBS["expand:island"] = expand
 JOBS["latest:rts"] = lambda b: scene.rts_play(b, "latest")
 JOBS["prev:rts"] = lambda b: scene.rts_play(b, "prev")
@@ -1062,7 +1089,7 @@ def run(b, job):
     log(f"tools: start {job}")
     gems = b.diamonds()
     try:
-        fn(b)
+        return fn(b)
     finally:
         log(f"tools: end {job}")
         b.watch_diamonds(job, gems)

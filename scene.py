@@ -1140,10 +1140,13 @@ def send_march(b, wait=2.0, guard=True, quick=True):
     return not march_refused(b) and went
 
 
-def rally_march(b):
+def rally_march(b, own=False):
     """出征 a rally from the open NBattleMain with one unit, the strongest in reserve: a rally pays its 队员奖励 per
-    member whatever it brings, and a full lineup would take the places other members need. No gathering hero goes."""
+    member whatever it brings, and a full lineup would take the places other members need. No gathering hero goes.
+    A rally of our own (own) takes 琪琪 first: her 透视眼镜 takes 2 体力 off a 战锤 as off a 黑暗军团."""
     clear_lineup(b)
+    if own:
+        pick_heroes(b, HUNT_HEROES)
     guard_heroes(b)
     seen = [u for u in battle_state(b).get("reserve", []) if u["seen"]]
     if seen:
@@ -1270,8 +1273,8 @@ def recall_main(b):
 
 
 LIBRARY_JS = """(() => {
-  // the alliance's 通用科技资料库 (超级矿, territory type 2) that can be gathered (State 3), and whether a march of
-  // ours is on it (marchType 61): [x, y, ours] or null
+  // an alliance 资料库 (超级矿, territory type 2: 通用科技资料库, 核心建筑资料库) that can be gathered (State 3), and
+  // whether a march of ours is on one (marchType 61): [x, y, ours, name] or null
   const U = __require('DataCenter').DATA.UserData, td = U.Alliance && U.Alliance.territoryData;
   if (!td) return null;
   const m = (td.getTerritoryItemIdArrByType(2) || []).map(i => td.getTerritoryItemDataById(i)).find(d => d && d.State === 3);
@@ -1279,45 +1282,61 @@ LIBRARY_JS = """(() => {
   const p = m.WorldMapPos || m.point, MM = __require('NWorldMapMarchModel').default.instance,
         DD = __require('NWorldMapData').default.instance;
   const ours = Object.keys(MM.myMarch || {}).some(id => { const x = DD.marches[id]; return x && x.marchType === 61; });
-  return [p.x, p.y, ours];
+  return [p.x, p.y, ours, m.Name];
 })()"""
+LIBRARY_SPOT_JS = """((tx, ty) => {
+  // where the 资料库 at tile (tx, ty) is on screen: its world-map entity (type 40) if loaded, else reckoned from our
+  // city's entity (112 map units a tile along x; y -60.75 a tile along y and -10 along x): [x, y, loaded]
+  const W = __require('NWorldMapData').default.instance, U = __require('DataCenter').DATA.UserData;
+  const cam = cc.Camera.cameras.find(c => c.node.name === 'Main Camera');
+  if (!cam) return null;
+  const r = cc.game.canvas.getBoundingClientRect(), d = cc.view.getDesignResolutionSize(), k = cam.zoomRatio * r.height / d.height;
+  let me = null, t = null;
+  W.entities.forEach(e => { if (e.type === 40 && Math.abs(e.tileX - tx) <= 2 && Math.abs(e.tileY - ty) <= 2) t = e;
+                            if (e.type === 1 && e.extData && e.extData.pid === U.UID) me = e; });
+  if (!t && !me) return null;
+  const sx = t ? t.screenX : me.screenX + 112 * (tx - me.tileX), sy = t ? t.screenY : me.screenY - 60.75 * (ty - me.tileY) - 10 * (tx - me.tileX);
+  return [Math.round(r.left + r.width / 2 + (sx - cam.node.x) * k), Math.round(r.top + r.height / 2 - (sy - cam.node.y) * k), !!t];
+})"""
 
 
 def library_open(b):
-    """True when the alliance has a 通用科技资料库 to gather at (it pays 科技宝箱, more than a field: the player)
-    and no march of ours is on it."""
+    """The alliance's gatherable 资料库 ([x, y, ours, name]) when no march of ours is on one (it pays more than a field:
+    the player), else None."""
     try:
         v = b.p.call("Runtime.evaluate", expression=LIBRARY_JS, returnByValue=True)["result"].get("value")
     except Exception:
-        return False
-    return bool(v) and not v[2]
+        return None
+    return v if v and not v[2] else None
 
 
-def gather_library(b, names):
-    """The team in names to the 通用科技资料库: 地图指令 (mapCommandList) → a marker's locate button (btn_jump) puts
-    the camera on it → the tile in the middle → 采集 → + (btnAdd) → march_team. A marker that turns out to be
-    something else is closed and the next one tried. True when it went, False when the team did not go from it, None
-    when it was not reached (no marker for it): gather sends the team to a 农田 then. Not reached ends on the home island."""
-    for k in range(3):
-        close_popups(b)
-        to_world(b)
-        m = find(b, "hud", name="mapCommandList") or find(b, "map", name="mapCommandList")
-        if not m or not press(b, m, wait=1.5):
+def gather_library(b, names, lib):
+    """The team in names to the 资料库 lib (library_open): on the world map the camera is dragged until its tile is
+    on screen (LIBRARY_SPOT_JS), the tile tapped → 采集 → + (btnAdd) → march_team. True when it went, False when the
+    team did not go from it, None when it was not reached: gather sends the team to a 农田 then."""
+    import tools
+    x, y, _, name = lib
+    close_popups(b)
+    to_world(b)
+    for _ in range(8):
+        v = b.p.call("Runtime.evaluate", expression=f"{LIBRARY_SPOT_JS}({x}, {y})", returnByValue=True)["result"].get("value")
+        if not v:
             break
-        jumps = [i for i in buttons(b, "win") if i["name"] == "btn_jump"]
-        if k >= len(jumps):
-            break
-        press(b, jumps[k], wait=3.0)
-        tap_middle(b)
-        g = find(b, "win", name="btnGather", text="采集")
-        if "NWorldAllianceMinePopup" not in wins(b) or "通用科技资料库" not in tips(b) or not g:
-            continue
-        press(b, g, wait=2.0)
-        add = find(b, "win", name="btnAdd")
-        if not add or "NBattleMain" not in press(b, add, wait=2.5):
-            break
-        return march_team(b, names, "通用科技资料库")
-    log("gather: 通用科技资料库 not reached")
+        sx, sy, seen = v
+        if seen and 200 < sx < 1400 and 200 < sy < 700:
+            b.click(sx, sy, wait=1.5)
+            g = find(b, "win", name="btnGather", text="采集")
+            if "NWorldAllianceMinePopup" not in wins(b) or "资料库" not in tips(b) or not g:
+                break
+            press(b, g, wait=2.0)
+            add = find(b, "win", name="btnAdd")
+            if not add or "NBattleMain" not in press(b, add, wait=2.5):
+                break
+            return march_team(b, names, name)
+        dx, dy = max(-500, min(500, 800 - sx)), max(-250, min(250, 450 - sy))
+        tools.drag(b, (800, 450), (800 + dx, 450 + dy))
+        time.sleep(1.0)
+    log(f"gather: {name} not reached")
     close_popups(b)
     return None
 
@@ -1393,7 +1412,7 @@ def castle_cos(b):
 
 def gather(b):
     """采集 on the world map by the GATHER_TEAMS: 大郎 (GATHER_HEROES) to a 油田, and with 3 march queues or more
-    a 粮食 team (FOOD_HEROES) to a 农田 too, or to the alliance's 通用科技资料库 while it is open (library_open).
+    a 粮食 team (FOOD_HEROES) to a 农田 too, or to an alliance 资料库 while one is open (library_open).
     Gathering marches (the player's own included) take at most all queues but one: that one stays for 主力's hunts.
     A team whose march is not out goes again as soon as a queue is free: the troops that came home are merged first
     (merge_home_troops), then gather_one or gather_library. Runs before hunt every round,
@@ -1422,8 +1441,9 @@ def gather(b):
             continue
         merge_home_troops(b)
         before = {c[2] for c in march_cells(b)}
-        went = gather_library(b, heroes) if name == "food" and library_open(b) else None
-        if went is None:        # no 通用科技资料库 open, or not reached: the field
+        lib = name == "food" and library_open(b)
+        went = gather_library(b, heroes, lib) if lib else None
+        if went is None:        # no 资料库 open, or not reached: the field
             to_world(b)
             went = gather_one(b, x, y, kind, heroes)
         if went:
@@ -1705,7 +1725,8 @@ def hunt(b):
     enemy is stronger. Off unless
     设置's 自动打同级黑暗军团 is on (the user asked for these fights). While the game's 自动打野 lasts none of this runs:
     its stopped queue is sent out again instead (auto_hunt_restart), whatever that switch says. 战锤 rallies of our
-    own (start_rallies) go before all of it, 自动打野 or not: they pay more for the 体力."""
+    own (start_rallies) take what 体力 the 黑暗军团 leave, or all of it with hunting switched off: with 琪琪 a 黑暗空军
+    pays more 联盟币 and 核心建筑设计图 a 体力 than a 战锤 (the player's counts), and 金矿设计图 besides."""
     import tools
     global _hunt_last
     if time.time() - _hunt_last < HUNT_EVERY or time.time() < _march_full_until:
@@ -1715,9 +1736,6 @@ def hunt(b):
     t = b.p.call("Runtime.evaluate", expression=DROID_JS, returnByValue=True)["result"].get("value")
     if t is not None and 0 <= t <= 2400:    # every day from the reset to the droid's end: queues kept free for it
         return log("hunt: 联盟机甲 time, queues kept for its rally")
-    if "战锤" in _rally_used_up and start_rallies(b):
-        _hunt_last = time.time()
-        return
     # the game's own 自动打野 spends the same 体力 on the same monsters: while its time lasts the 体力 is its own,
     # and once 体力 is back a stopped queue is sent out again (the player set it up, whatever 设置 says)
     auto = b.p.call("Runtime.evaluate", expression=AUTO_HUNT_JS, returnByValue=True)["result"].get("value")
@@ -1733,6 +1751,8 @@ def hunt(b):
     if auto is None:
         log("hunt: 自动打野 state unreadable, hunting anyway")
     if not b.on("hunt"):
+        if "战锤" in _rally_used_up and start_rallies(b):
+            _hunt_last = time.time()
         return
     _hunt_last = time.time()
     keep = tools.setting(b, "hunt_keep")
@@ -1749,16 +1769,18 @@ def hunt(b):
         sent += 1
     log(f"hunt: {sent} attacks sent")
     close_popups(b)
+    if "战锤" in _rally_used_up:        # 体力 the 黑暗军团 left (none found, too strong, queues): our own 战锤
+        start_rallies(b)
 
 
 RALLY_COST = 10            # 体力 a 战锤 rally of our own takes
 
 
 def start_rallies(b):
-    """Once today's 战锤 队员奖励次数 are used up (auto_rally), 体力 goes to 战锤 rallies of our own before 黑暗军团:
-    搜索 → 集结 → 战锤-4000 → 搜索 (the level as the player left it) → 集结 -10 → one unit (rally_march). One strong
-    unit beats it alone (a 92M unit, a 37.1M lv49). While 体力 stays above 打怪保留体力 plus 10 and a queue is free, at
-    most 3. True when one went."""
+    """Once today's 战锤 队员奖励次数 are used up (auto_rally), the 体力 the 黑暗军团 leave (hunt) goes to 战锤 rallies
+    of our own: 搜索 → 集结 → 战锤-4000 → 搜索 (the level as the player left it) → 集结 -10 → 琪琪 and one unit
+    (rally_march). One strong unit beats it alone (a 92M unit, a 37.1M lv49). While 体力 stays above 打怪保留体力 plus 10
+    and a queue is free, at most 3. True when one went."""
     import tools
     keep = tools.setting(b, "hunt_keep")
     to_world(b)
@@ -1782,7 +1804,7 @@ def start_rallies(b):
         if not r or "NBattleMain" not in press(b, r, wait=2.0):
             log(f"rally: 集结 did not open the lineup ({tips(b)[:60]})")
             break
-        if not rally_march(b):
+        if not rally_march(b, own=True):
             break
         sent += 1
         to_world(b)
@@ -1796,11 +1818,26 @@ BUILD_TECH = ("300000", "301000", "302000", "303000")     # 建造等级: 金矿
 MERGE_TECHS = ("310000", "311000", "312000", "313000")    # 合成等级上限, the same four
 
 
-def hunt_types():
-    """The player's rule, by the drops: while any 单位等级 tech (陆、海、空) is under 作战指挥所's level, 黑暗陆军 first
+GOLD_PLAN_JS = """(() => {
+  // 金矿设计图 (300001) in the bag and what 金矿建造 (science group 300000) asks for its next level: [have, need].
+  // The row and its cost as the game's own check reads them: the player's techs are in science_v1, not science, and
+  // item_id/item_amount (or their _world pair) list several items as 'id|id' and 'n|n'
+  const r = __require('ScienceController').default.GetNextScienceDataByGroupId(300000);
+  const ids = r ? String(r.item_id_world || r.item_id).split('|') : [], n = r ? String(r.item_amount_world || r.item_amount).split('|') : [];
+  const i = ids.indexOf('300001');
+  return i < 0 ? null : [__require('DataCenter').DATA.UserData.getItemAmount(300001), Number(n[i])];
+})()"""
+
+
+def hunt_types(b):
+    """The player's rule, by the drops: while the bag holds fewer 金矿设计图 than 金矿建造's next level takes, 黑暗空军
+    first (金矿 comes first). Else while any 单位等级 tech (陆、海、空) is under 作战指挥所's level, 黑暗陆军 first
     (its 单位升级图纸 raise the units' 合成等级). Once all three stand at it, the lower of the other two rows of the
     指挥所 goes first: 黑暗空军 (设计图) for 建造等级, 黑暗海军 (金矿升级图纸 and the factories' 升级图纸) for
     合成等级上限; a tie or a row not read yet goes to 黑暗海军. Every kind is the fallback of the one before."""
+    gold = b.p.call("Runtime.evaluate", expression=GOLD_PLAN_JS, returnByValue=True)["result"].get("value")
+    if gold and gold[0] < gold[1]:      # 金矿 first (the player): 黑暗空军 drops its 设计图
+        return ("黑暗空军", "黑暗海军", "黑暗陆军")
     lv = [unit_tech.get(k) for k in BAG_PICK]
     core = unit_tech.get(HQ_CORE)
     if not (core and all(v is not None and v >= core for v in lv)):
@@ -1835,7 +1872,7 @@ def hunt_search(b, level, kind):
 def hunt_one(b, level):
     """One attack on the nearest 黑暗军团 of level, from the world map. True when the march went, "weak" when
     hunt_march held it back, False otherwise."""
-    for kind in hunt_types():
+    for kind in hunt_types(b):
         to_world(b)         # a failed hunt_search closes its panel through close_popups, which goes home
         if not open_search(b, "toggle1", "敌军"):
             log("hunt: search panel did not open")
@@ -2954,9 +2991,55 @@ MINE_JS = """(() => {
   const c = all.find(n => n.name === 'content' && n.parent && n.parent.name === 'widgetnode');
   const nums = all.filter(n => n.parent && n.parent.name === 'progressNode' && n.activeInHierarchy)
     .flatMap(n => n.getComponentsInChildren(cc.Label)).map(l => l.string).filter(t => /^\\d+\\/\\d+$/.test(t));
-  return {slots: c ? c.children.filter(k => k.activeInHierarchy).map(k => ({i: k.name, open: k.getComponentsInChildren(cc.Label)
-    .some(l => l.node.activeInHierarchy && l.node.name === 'tips' && l.string === '点击开采')})) : [], nums};
+  // each slot's mine (MineCaveHomeMineItem's _info → mine_cave row): star and type (1 金矿, 2 科技矿, 3 雷神矿, 4 农田,
+  // 5 油田); free: 探测 left free today (MineCaveHomePanel's todayRefreshNum against DATACONFIG 1051's second number)
+  const T = __require('TableManager').TABLE, N = __require('TableName').TableName, I = cc.js._registeredClassNames['MineCaveHomeMineItem'];
+  const spec = k => { const m = I && k.getComponentsInChildren(I)[0], id = m && m._info && m._info.simpleInfo && m._info.simpleInfo.specId;
+                      return (id && T.getTableDataById(N.mine_cave, String(id))) || {}; };
+  const P = cc.js._registeredClassNames['MineCaveHomePanel'], pc = P && p.getComponent(P);
+  const lim = Number(((T.getTableDataById(N.DATACONFIG, '1051') || {}).value || '').split('|')[1]) || 0;
+  const free = pc && pc._info ? Math.max(0, lim - (pc._info.todayRefreshNum || 0)) : 0;
+  return {slots: c ? c.children.filter(k => k.activeInHierarchy).map(k => ({i: k.name, star: spec(k).star || 0, type: spec(k).type || 0,
+    open: k.getComponentsInChildren(cc.Label).some(l => l.node.activeInHierarchy && l.node.name === 'tips' && l.string === '点击开采')})) : [],
+    nums, free};
 })()"""
+MINE_FREE_JS = """(() => {
+  // 探测's free label is up (freeRefreshNode) and its paid one (diamondRefreshNode) is not: the panel's own reading
+  const P = cc.js._registeredClassNames['MineCaveHomePanel'];
+  const c = P && cc.director.getScene().getComponentsInChildren(P).find(x => x.node.activeInHierarchy);
+  return !!(c && c.freeRefreshNode && c.freeRefreshNode.activeInHierarchy && !(c.diamondRefreshNode && c.diamondRefreshNode.active));
+})()"""
+MINE_GOOD_STAR = 4      # 探测 (free tries only) runs while no mine we can dig is this good: 5 stars dig twice what 2 do
+MINE_TYPE_ORDER = (2, 1, 3, 5, 4)   # same stars: 科技矿 (technology items) first, then 金矿, 雷神矿, 油田, 农田
+
+
+def mine_probe(b, skipped):
+    """探测 (btnfresh) on the open MineCaveHomePanel while its free tries last and no mine we can dig (open and not in
+    skipped, the slots mine_cave found no free heroes for) has MINE_GOOD_STAR stars: it re-rolls the stars of every
+    idle mine (ours cannot be locked). Never a paid one: the panel must show its free label (MINE_FREE_JS), the tries
+    stop at the free count read first, and a box the press brings up is closed, never confirmed."""
+    tries, cap = 0, None
+    for _ in range(8):
+        v = b.p.call("Runtime.evaluate", expression=MINE_JS, returnByValue=True)["result"].get("value")
+        mine = [x for x in (v or {}).get("slots", []) if x["open"] and x["i"] not in skipped]
+        cap = v.get("free", 0) if v and cap is None else cap
+        if not v or not mine or max(x["star"] for x in mine) >= MINE_GOOD_STAR or v.get("free", 0) <= 0 or tries >= cap:
+            break
+        btn = find(b, "win", name="btnfresh")
+        if not btn or not b.p.call("Runtime.evaluate", expression=MINE_FREE_JS, returnByValue=True)["result"].get("value"):
+            break           # the button has no text: the free label next to it says a try is free
+        if press(b, btn, wait=2.0)[-1:] != ["MineCaveHomePanel"]:
+            # a ConfirmPanel (TipsLayer) with mine_cave81: the game asks it on the first 探测 (marking it asked as it
+            # shows) and before a paid one, same text both times, so it is closed and this round probes no more
+            log(f"mine: 探测 asked something, closed ({tips(b)[:60]})")
+            close_popups_until(b, "MineCaveHomePanel")
+            break
+        time.sleep(1.5)
+        tries += 1
+    if tries:       # after the 8th try the loop ends without reading the stars it rolled
+        v = b.p.call("Runtime.evaluate", expression=MINE_JS, returnByValue=True)["result"].get("value") or v
+        stars = [x["star"] for x in (v or {}).get("slots", []) if x["open"]]
+        log(f"mine: 探测 {tries} times, our mines now {sorted(stars, reverse=True)}")
 
 
 MINE_READY_JS = """(() => {
@@ -2982,8 +3065,9 @@ MINE_KEEP_JS = """((names) => {
 
 def mine_cave(b):
     """次元矿洞 (BtnDimNode in the base): claim finished digs (btnReceive), then send heroes to every slot that shows
-    点击开采: 自动布阵 → 派遣, while one of the cave's own dig queues (not march queues) is free and digs are left today. Free. 探测 (btnfresh) costs
-    勋章 once its free tries are gone and is never pressed."""
+    点击开采, the most stars first (then MINE_TYPE_ORDER): 自动布阵 → 派遣, while one of the cave's own dig queues (not
+    march queues) is free and digs are left today. Free. Before each dig, 探测 while none left idle has
+    MINE_GOOD_STAR stars (mine_probe), with its free tries only: past them it costs 勋章 and is never pressed."""
     global _mine_last
     if time.time() - _mine_last < MINE_EVERY:
         return
@@ -3009,11 +3093,16 @@ def mine_cave(b):
     if helps:
         log(f"mine: asked the alliance for help on {helps} digs")
     v, skipped = None, set()
+    rank = lambda x: (-x["star"], MINE_TYPE_ORDER.index(x["type"]) if x["type"] in MINE_TYPE_ORDER else 9)
     for _ in range(5):
         v = b.p.call("Runtime.evaluate", expression=MINE_JS, returnByValue=True)["result"].get("value")
         if not v or any(n.startswith("0/") for n in v["nums"]):     # no free queue, or no digs left today
             break
-        k = next((s["i"] for s in v["slots"] if s["open"] and s["i"] not in skipped), None)
+        # before each dig: a mine being dug is no longer idle, so 探测 now re-rolls only what is left (the player:
+        # take the 5-star one, then probe on for the next)
+        mine_probe(b, skipped)
+        v = b.p.call("Runtime.evaluate", expression=MINE_JS, returnByValue=True)["result"].get("value") or v
+        k = next((x["i"] for x in sorted(v["slots"], key=rank) if x["open"] and x["i"] not in skipped), None)
         slot = k is not None and next((i for i in buttons(b, "win")
                                        if i["path"].endswith(f"content/{k}/mineItem/btn")), None)
         if not slot or "MineCaveHomeMineDetailPanel" not in press(b, slot, wait=1.5):
