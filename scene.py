@@ -1322,6 +1322,75 @@ def gather_library(b, names):
     return None
 
 
+COS_JS = """(() => {
+  // 圣诞魔法变装秀 (activity type 113): [used today, daily cap (type_para2), magic ready at (lastCosEndTime)] or null
+  const AC = __require('ActivityController').ActivityController.Instance;
+  if (!AC.ActivityCastleCosOpen) return null;
+  const m = AC.getActivityMap(), vals = m instanceof Map ? [...m.values()] : Object.values(m);
+  const a = vals.find(x => x && x.type === 113 && x.extra);
+  return a ? [Number(a.extra.todayCosNum) || 0, Number(a.type_para2) || 5, Number(a.extra.lastCosEndTime) || 0,
+              __require('DataCenter').DATA.ServerTime] : null;
+})()"""
+COS_TARGETS_JS = """(() => {
+  // alliance members' cities on the world map not wearing a 变装 skin, nearest the screen centre first: [x, y, name]
+  const D = __require('DataCenter').DATA, U = D.UserData, W = __require('NWorldMapData').default.instance;
+  const cos = (__require('ActivityController').ActivityController.Instance.getCastleCosInfo() || []).map(x => x.id);
+  const cam = cc.Camera.cameras.find(c => c.node.name === 'Main Camera');
+  if (!cam || !U.Alliance || !U.Alliance.Aid) return [];
+  const r = cc.game.canvas.getBoundingClientRect(), d = cc.view.getDesignResolutionSize(), k = cam.zoomRatio * r.height / d.height;
+  const cx = r.left + r.width / 2, cy = r.top + r.height / 2, out = [];
+  W.entities.forEach(e => {
+    const x = e.extData || {};
+    if (e.type !== 1 || x.pid === U.UID || x.aid !== U.Alliance.Aid || cos.indexOf(x.skinId) >= 0) return;
+    const px = Math.round(cx + (e.screenX - cam.node.x) * k), py = Math.round(cy - (e.screenY - cam.node.y) * k);
+    if (px < r.left + 150 || px > r.right - 150 || py < r.top + 150 || py > r.bottom - 150) return;
+    let name = ''; try { name = JSON.parse(x.playerInfo).username; } catch (er) {}
+    out.push([px, py, name]);
+  });
+  return out.sort((a, b) => Math.hypot(a[0] - cx, a[1] - cy) - Math.hypot(b[0] - cx, b[1] - cy)).slice(0, 5);
+})()"""
+
+
+_cos_until = 0.0         # the magic's next cast as the server said it (the activity's lastCosEndTime lags behind)
+
+
+def castle_cos(b):
+    """圣诞魔法变装秀: 5 casts a day, 5 minutes apart (activity_des_920018), each on another commander's city pays a
+    圣诞礼盒. When the magic is ready, an alliance member's city near ours on the world map (COS_TARGETS_JS) → its
+    popup's 魔法变装 (BtnCastlecos). A 恢复中 tip gives the time left; the count going up or the popup giving way to
+    another window says it worked."""
+    global _cos_until
+    v = b.p.call("Runtime.evaluate", expression=COS_JS, returnByValue=True)["result"].get("value")
+    if not v or v[0] >= v[1] or v[2] > v[3] or time.time() < _cos_until:
+        return
+    tried = set()
+    for _ in range(5):      # a city that did not take it is shut with close_popups, which goes home: each try maps afresh
+        to_world(b)
+        targets = b.p.call("Runtime.evaluate", expression=COS_TARGETS_JS, returnByValue=True)["result"].get("value") or []
+        t = next((t for t in targets if (t[2] or (t[0], t[1])) not in tried), None)
+        if not t:
+            break
+        x, y, name = t
+        tried.add(name or (x, y))
+        b.click(x, y, wait=1.5)
+        i = find(b, "win", name="BtnCastlecos")
+        if not i or "NWorldCityPopup" not in wins(b):
+            close_popups(b)
+            continue
+        after = press(b, i, wait=1.0)
+        wait = re.search(r"恢复中.*?(\d+):(\d\d):(\d\d)", tips(b).replace(" ", ""))
+        now = b.p.call("Runtime.evaluate", expression=COS_JS, returnByValue=True)["result"].get("value")
+        close_popups(b)
+        if wait:
+            h, m, sec = map(int, wait.groups())
+            _cos_until = time.time() + h * 3600 + m * 60 + sec + 5
+            return log(f"castle cos: magic recovering, {m}:{sec:02d} left")
+        if (now and now[0] > v[0]) or after != ["NWorldCityPopup"]:
+            _cos_until = time.time() + 300
+            return log(f"castle cos: {name} dressed up ({now and now[0]}/{v[1]}, windows {after})")
+    log("castle cos: no city took the magic")
+
+
 def gather(b):
     """采集 on the world map by the GATHER_TEAMS: 大郎 (GATHER_HEROES) to a 油田, and with 3 march queues or more
     a 粮食 team (FOOD_HEROES) to a 农田 too, or to the alliance's 通用科技资料库 while it is open (library_open).
