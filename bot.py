@@ -51,7 +51,7 @@ GAME_LOAD_SECONDS = 120
 
 # names of "act:kind" jobs, shown in the page (BUTTON_JS) and in the notification when a job ends
 JOB_ACT_NAMES = {"merge": "合并", "build": "造8合1", "build4": "造4合1", "merge2": "合并两次", "train": "全部生产",
-                 "clean": "合并整理", "arrange": "一键整理", "expand": "扩建",
+                 "clean": "合并整理", "expand": "扩建",
                  "latest": "最新关", "prev": "上一关"}
 JOB_KIND_NAMES = {"all": "全部兵种", "island": "全岛", "rts": "精英挑战"}
 
@@ -113,14 +113,14 @@ BUTTON_JS = r"""
   wrap.style.cssText = 'position:relative';
   wrap.appendChild(menuBtn); wrap.appendChild(menu); jobs.appendChild(wrap);
   const NAMES = __JOB_ACT_NAMES__, KIND_NAMES = __JOB_KIND_NAMES__;
-  for (const [kind, acts] of [['金矿', 'mb'], ['兵工厂', 'mb'], ['造船厂', 'mb'], ['飞机厂', 'mb'], ['战车', 'm'], ['船', 'm'], ['飞机', 'm'], ['all', 'mct'], ['island', 'ae'], ['rts', 'lp']]) {
+  for (const [kind, acts] of [['金矿', 'mb'], ['兵工厂', 'mb'], ['造船厂', 'mb'], ['飞机厂', 'mb'], ['战车', 'm'], ['船', 'm'], ['飞机', 'm'], ['all', 'mct'], ['island', 'e'], ['rts', 'lp']]) {
     const row = document.createElement('div');
     row.style.cssText = 'display:flex;gap:6px;align-items:center';
     const name = document.createElement('span');
     name.textContent = KIND_NAMES[kind] || kind;
     name.style.cssText = 'font:bold 13px sans-serif;color:#333;width:48px';
     row.appendChild(name);
-    for (const act of ['merge', 'build', 'clean', 'train', 'arrange', 'expand', 'latest', 'prev']) {
+    for (const act of ['merge', 'build', 'clean', 'train', 'expand', 'latest', 'prev']) {
       if (!acts.includes(act[0])) continue;
       const j = document.createElement('button');
       j.textContent = NAMES[act];
@@ -392,11 +392,13 @@ class Bot:
                 return
         self.stuck = 0
         self.step_times, t0 = [], time.time()
+        # 智能训练 first: its 2 minutes are spent at once, not after a long round (the player)
+        self.run_step("smart train", lambda: tools.smart_train(self), seconds=600)   # 2 min of taps, then one unit per capped factory
         # first thing after a start, then hourly; one more step's time past the budget for the closing train_all
         self.run_step("expand", self.expand, seconds=tools.EXPAND_BUDGET + STEP_SECONDS)
         for name, fn in (("collect", scene.collect), ("tasks", scene.claim_tasks), ("bounty", scene.bounty), ("rally", scene.auto_rally), ("radar", scene.radar), ("gather", scene.gather), ("hunt", scene.hunt), ("truck", scene.truck), ("treasure", scene.treasure_shop), ("mine", scene.mine_cave), ("adventure", scene.adventure), ("rts", scene.rts_farm),
                          ("red dots", scene.red_dot_sweep), ("hero recruit", scene.hero_recruit), ("hero upstar", scene.hero_upstar), ("talent", scene.talent), ("counter", scene.counter_study),
-                         ("alliance", scene.alliance), ("donate", scene.alliance_donate), ("build donate", scene.alliance_build_donate), ("mail", scene.mail),
+                         ("alliance", scene.alliance), ("chat reward", scene.chat_reward), ("donate", scene.alliance_donate), ("build donate", scene.alliance_build_donate), ("mail", scene.mail),
                          ("bag", scene.use_bag_items),      # after alliance gifts and mail, which fill the bag
                          ("strengthen", scene.strengthen),  # after the bag merged parts
                          ("merge", lambda b: b.merge_all()), ("hq tech", scene.hq_tech), ("hero skills", scene.hero_skills), ("card", scene.card_watch),

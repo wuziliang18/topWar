@@ -196,17 +196,7 @@ def train_all(b):
             made += len(idle)
             continue
         for f in idle:
-            b.close_popups()
-            f, _ = pan_pair_into_view(b, kind, f, f)
-            if not f:
-                continue
-            btn = None
-            for _ in range(2):              # a tap on an already selected building deselects it
-                b.click(int(f["x"]) + 3, int(f["y"]) + 15, wait=1.0)
-                # ProductingNode is the train button; VipArmyNode beside it is the paid offer
-                btn = ui_button(b, "ProductingNode", (f["x"], f["y"]))
-                if btn:
-                    break
+            btn = train_button(b, kind, f)
             if not btn:
                 log(f"tools: train {kind} lv{f['level']}: no produce button")
                 continue
@@ -215,6 +205,121 @@ def train_all(b):
             made += 1
             b.close_popups()
     log(f"tools: train: {made} buildings queued")
+
+
+FREE_TRAIN_JS = """(() => {
+  // trainings that finish at once: 智能训练's (30 within 2 minutes of use, less the ones done) plus hero and skin buffs
+  let D = null; for (const n of ['GameData', 'DataCenter', 'DATA']) { try { const x = __require(n); if (x.DATA) { D = x.DATA; break; } } catch (e) {} }
+  return D ? D.UserData.getFreeArmyBuildAmt() : null;
+})()"""
+SMART_WINDOW = 110          # seconds of the skill's 2 minutes spent training; the rest is slack for the last tap
+
+
+def free_trains(b):
+    return b.p.call("Runtime.evaluate", expression=FREE_TRAIN_JS, returnByValue=True)["result"].get("value") or 0
+
+
+def train_button(b, kind, f):
+    """Select factory f (panned into view) and find its train button (ProductingNode, paid with gold; VipArmyNode
+    beside it is the paid offer). The button's spot, or None."""
+    b.close_popups()
+    f, _ = pan_pair_into_view(b, kind, f, f)
+    if not f:
+        return None
+    for _ in range(2):              # a tap on an already selected building deselects it
+        b.click(int(f["x"]) + 3, int(f["y"]) + 15, wait=1.0)
+        btn = ui_button(b, "ProductingNode", (f["x"], f["y"]))
+        if btn:
+            return btn
+    return None
+
+
+def train_capped(b):
+    """After 智能训练: one unit queued in every idle factory that stands on its kind's merge cap (it can merge no
+    further), tanks first. Training is slow; one each is about done when the skill comes back 12 h later (the player)."""
+    queued = Counter()
+    for kind in FACTORY.values():
+        fs = buildings(b, kind)
+        cap = merge_cap(b, kind)
+        for f in [i for i in fs if cap and i["level"] >= cap and i["idle"]]:
+            btn = train_button(b, kind, f)
+            if btn:
+                b.click(*btn, wait=0.8)
+                queued[kind] += 1
+    b.close_popups()
+    log(f"smart train: queued one each in capped factories {dict(queued)}")
+
+
+def smart_kinds(tops):
+    """The kinds to train in, from each kind's best factory level: tanks first, then the others by level; a kind whose
+    best level is below every other kind's is left out (the player: a low level costs as much time and room)."""
+    low = [k for k in tops if all(tops[k] < v for o, v in tops.items() if o != k)]
+    return [k for k in sorted(tops, key=lambda k: (k != FACTORY["战车"], -tops[k])) if tops[k] and k not in low]
+
+
+def smart_train(b):
+    """秘密武器 智能训练 (skill 1, every 12 h): for 2 minutes up to 30 trainings finish at once. Each tap on a factory's
+    train button (ProductingNode, gold) then makes one unit at once, even with its queue full (the game's
+    OnClickProductOrHarvest lets a tap through while free_trains counts some left); the unit stands on a free tile
+    by the factory, else goes into its store. Only factories on their kind's best level train (the player: most per
+    tap and per tile), in the kinds smart_kinds picks, idle ones before busy ones. Taps go on while a tap still uses
+    a free training; then the troops are merged and train_capped queues the capped factories."""
+    if not scene.skill_ready(b, 1):
+        return
+    s = scene.secret_skill(b, 1)
+    if not s:
+        return b.close_popups()
+    b.click(s["x"], s["y"], wait=1.0)
+    ok = None
+    for _ in range(8):          # PlayerSkillController asks in the TipsLayer ConfirmPanel (使用【智能训练】…)
+        ok = delete_confirm(b, "智能训练")
+        if ok:
+            break
+        time.sleep(0.25)
+    if not ok:
+        log(f"smart train: no confirm box ({scene.tips(b)[:60]!r}), skill kept")
+        return b.close_popups()
+    b.click(ok["x"], ok["y"], wait=1.0)
+    end = time.time() + SMART_WINDOW
+    for _ in range(20):         # free_trains counts only once DATA.ServerTime (whole seconds) reaches the skill's start
+        if free_trains(b) > 0:
+            break
+        time.sleep(0.5)
+    made = Counter()
+    seen = free_trains(b)         # the player: rather tap too much than not at all, so a 0 here stops nothing
+    log(f"smart train: skill used, {seen} free")
+    tops = {k: max((i["level"] for i in buildings(b, k)), default=0) for k in FACTORY.values()}
+    for kind in smart_kinds(tops):
+        fs = buildings(b, kind)
+        top = tops[kind]
+        for f in sorted((i for i in fs if i["level"] == top), key=lambda i: not i["idle"]):
+            if time.time() >= end or (seen and free_trains(b) <= 0):
+                break
+            btn = train_button(b, kind, f)
+            if not btn:
+                continue
+            misses = 0
+            while time.time() < end and misses < 3:
+                left = free_trains(b)
+                seen = seen or left
+                if seen and left <= 0:
+                    break
+                b.click(*btn, wait=0.6)
+                for _ in range(6):          # the next tap waits for the server's answer (_netBack)
+                    if free_trains(b) < left:
+                        break
+                    time.sleep(0.25)
+                if free_trains(b) < left:
+                    made[kind] += 1
+                    misses = 0
+                    continue
+                misses += 1                 # no tile or store room, short of gold, a popup, or the count not yet up
+                log(f"smart train: {kind} lv{top} tap used nothing ({misses}): {scene.tips(b)[:60]!r}")
+    b.close_popups()
+    log(f"smart train: made {dict(made)} at once, {free_trains(b)} free left")
+    if made:
+        merge_troops(b, tuple(k for k, v in FACTORY.items() if v in made))
+    train_capped(b)
 
 
 def drag(b, a, c):
@@ -449,7 +554,7 @@ def merge_kind(b, kind, only=None, limit=60):
 
 
 CONFIRM_JS = """(() => {
-  // the game's own delete confirm (删除此部队, 删除此建筑): the panel's text, when it shows with its 确定
+  // the game's own ConfirmPanel (删除此部队, 删除此建筑, 智能训练, 一键合成): the panel's text, when it shows with its 确定
   const p = cc.find('UICanvas/TipsLayer/ConfirmPanel');
   if (!p || !p.activeInHierarchy) return null;
   const y = p.getComponentsInChildren(cc.Button).find(b => b.node.name === 'button_yes' && b.node.activeInHierarchy);
@@ -458,7 +563,7 @@ CONFIRM_JS = """(() => {
 
 
 def delete_confirm(b, what):
-    """The 确定 of the game's delete confirm when its text says what (删除此部队, 删除此建筑) and names nothing paid;
+    """The 确定 of the game's ConfirmPanel when its text says what (删除此部队, 删除此建筑, 智能训练) and names nothing paid;
     None otherwise."""
     text = b.p.call("Runtime.evaluate", expression=CONFIRM_JS, returnByValue=True)["result"].get("value") or ""
     if what not in text or scene.PAID_TEXT.search(text):
@@ -779,9 +884,10 @@ def open_card(b, kind):
 def build_batch(b, kind, n):
     """Place n of a kind; the ids of the new buildings. Depending on the panel's state a card tap builds one
     straight away, shows 点击建造, or starts placing with a ✓ button: go by what is on screen, count by data."""
+    scene.rally_while_building(b)
     before = {i["id"] for i in buildings(b, kind)}
     count = lambda: len({i["id"] for i in buildings(b, kind)} - before)
-    stalls = 0
+    stalls, coins = 0, kind != "金矿"     # 金矿 short of gold open the 金币砰砰宝箱 once (the player)
     while count() < n and stalls < 4:
         had = count()
         sure = sure_button(b)
@@ -800,8 +906,15 @@ def build_batch(b, kind, n):
         if not (count() > had or (not sure and sure_button(b))):     # a ✓ press that placed nothing is a stall too
             stalls += 1
             msgs = scene.tips(b)
-            if any(k in msgs for k in ("探索", "不足", "上限")):
-                log(f"tools: build {kind} stop: {msgs}")
+            short = "不足" in msgs or "需要金币" in msgs      # the gold dialog (UIFrameDialog2) says 需要金币以继续
+            if short and not coins:
+                coins = True
+                close_build(b)
+                if scene.COIN_BOX in scene.use_bag_items(b, coins=True):
+                    stalls = 0
+                    continue
+            if short or any(k in msgs for k in ("探索", "上限")):
+                log(f"tools: build {kind} stop: {msgs[:80]}")
                 break
     close_build(b)
     new = {i["id"] for i in buildings(b, kind)} - before
@@ -848,8 +961,7 @@ def expand(b, budget=EXPAND_BUDGET):
     2. 金矿 up to its best level and at least its minimum, factories up to their minimum on their best level and the
        lower ones deleted: upgrade_kind
     3. train every kind (none while 自动造兵 is off)
-    More 金矿 (造8合1) and the island tidy (一键整理) are left to the page's buttons: the player lays the island out
-    by hand.
+    More 金矿 (造8合1) is left to the page's button; the player lays the island out by hand.
     Gold only."""
     end = time.time() + budget
     scene.store_merge(b)
@@ -929,384 +1041,6 @@ def grow(b, kind):
     fill_single(b, kind)
     return True
 
-# ---- 一键整理: 金矿 at the top of the island, 兵工厂 at the bottom, 造船厂 in a row ----
-
-ISLAND_JS = """(() => {
-  // the home island as tiles: ground and sea, the owner of each occupied tile, and every unit by its tile
-  const U = __require('HomeMapUtils').default, DC = __require('DataCenter'), UD = (DC.DATA || DC.default.DATA).UserData;
-  const T = __require('TableManager').TABLE, TN = __require('TableName').TableName;
-  const ground = [], sea = [], own = {}, units = {}, noBuild = {};
-  for (const k in UD.HomeFreePoints) {
-    if (UD.HomeFreePoints[k] != 1 || UD.HomeObstaclePoints[k] == 1) continue;
-    if (U.checkPointTypeLegal(+k, 1)) ground.push(+k); else if (U.checkPointTypeLegal(+k, 0)) sea.push(+k);
-  }
-  for (const k in UD.HomeItemPoints) { const v = UD.HomeItemPoints[k]; if (v && v.itemType != -1) own[k] = v.ownerPos; }
-  for (const n of cc.find('Canvas/HomeMap/BuildingNode').children) {
-    if (!n.active) continue;
-    const c = n.getComponent('BuildingItem'), a = n.getComponent('ArmyItem');
-    if (c && c._cfgData) {
-      const d = c._cfgData;
-      units[c._Pos] = {id: String(c._UserBuildingId), group: d.group, level: c._Level, w: d.width, h: d.height || d.width,
-                       pt: d.point_type};
-      if (!(d.group in noBuild)) noBuild[d.group] = ground.filter(p => !U.checkBuildingLegalInPoint(d.id, p));
-    } else if (a) {
-      const d = T.getTableDataById(TN.ARMY, String(a._ArmyId || a._Id)) || {};
-      units[a._Pos] = {id: String(a._Id), group: 'army' + a._GroupId, level: a._Level, w: d.width || 1, h: d.height || 1,
-                       pt: d.point_type};
-    }
-  }
-  return JSON.stringify({ground, sea, own, units, noBuild});
-})()"""
-
-TILE_JS = """(ps => {
-  // the screen spot of each tile, the same spot game.js gives a unit standing on it
-  const U = __require('HomeMapUtils').default, home = cc.find('Canvas/HomeMap/BuildingNode');
-  const cam = cc.Camera.main, cw = cam.node.convertToWorldSpaceAR(cc.v2(0, 0));
-  const r = cc.game.canvas.getBoundingClientRect(), d = cc.view.getDesignResolutionSize(), k = cam.zoomRatio * r.height / d.height;
-  return JSON.stringify(ps.map(p => { const w = home.convertToWorldSpaceAR(U.getNodePos(U.getMapPosByPosId(p)));
-    return [Math.round(r.left + r.width / 2 + (w.x - cw.x) * k), Math.round(r.top + r.height / 2 - (w.y - cw.y) * k)]; }));
-})"""
-
-ARRANGE = (("金矿", "top"), ("兵工厂", "bottom"), ("飞机厂", "bottom"), ("造船厂", "row"))    # 飞机厂 stack on the 兵工厂
-
-
-def evaluate(b, expression):
-    return json.loads(b.p.call("Runtime.evaluate", expression=expression, returnByValue=True)["result"]["value"])
-
-
-class Island:
-    """One read of the island. Tiles are pos ids x*1000+y; a unit stands on its pos and covers foot(pos, w, h)."""
-
-    def __init__(self, b):
-        m = evaluate(b, ISLAND_JS)
-        self.ground, self.sea = set(m["ground"]), set(m["sea"])
-        self.own = {int(k): v for k, v in m["own"].items()}
-        self.units = {int(k): u for k, u in m["units"].items()}
-        self.by_id = {u["id"]: p for p, u in self.units.items()}
-        self.no_build = {int(g): set(v) for g, v in m["noBuild"].items()}
-
-    def terrain(self, u):
-        return self.ground if u["pt"] == 1 else self.sea
-
-    def fits(self, u, pos, movable=(), keep_off=()):
-        """u could stand on pos once the units on movable tiles move away; keep_off tiles stay empty."""
-        tiles = foot(pos, u["w"], u["h"])
-        land, banned = self.terrain(u), self.no_build.get(u["group"], ())
-        me = self.by_id.get(u["id"])
-        return all(t in land and t not in banned and t not in keep_off
-                   and (self.own.get(t) in (None, me) or self.own.get(t) in movable) for t in tiles)
-
-
-def foot(pos, w, h):
-    x, y = divmod(pos, 1000)
-    return [(x - r + s) * 1000 + y + r + s for r in range(h) for s in range(w)]
-
-
-def coset(pos):
-    """Same-size buildings packed edge to edge sit on a lattice of steps (2, 2) and (2, -2); four of them cover the
-    island. Slots from one coset line up like bricks."""
-    x, y = divmod(pos, 1000)
-    return (x + y) // 2 % 2, (x - y) // 2 % 2
-
-
-def pick_slots(isl, u, n, key, movable, keep_off):
-    """n slots for units shaped like u, the n best by key on whichever coset lets them sit closest to the edge;
-    a coset that already holds more of them wins a tie."""
-    land = isl.terrain(u)
-    cands = [p for p in land if isl.fits(u, p, movable, keep_off)]
-    best = None
-    for c in {coset(p) for p in cands}:
-        chosen, used = [], set()
-        for p in sorted((p for p in cands if coset(p) == c), key=key):
-            tiles = foot(p, u["w"], u["h"])
-            if used.isdisjoint(tiles):
-                chosen.append(p)
-                used |= set(tiles)
-                if len(chosen) == n:
-                    break
-        if len(chosen) < n:
-            continue
-        score = (sum(key(p)[0] for p in chosen), -sum(isl.units.get(p, {}).get("group") == u["group"] for p in chosen))
-        if not best or score < best[0]:
-            best = (score, chosen)
-    return best[1] if best else None
-
-
-def row_slots(isl, u, n, movable, keep_off, near):
-    """n slots in one straight line (screen row or either diagonal), the line closest to near."""
-    cands = {p for p in isl.terrain(u) if isl.fits(u, p, movable, keep_off)}
-    nx, ny = near
-    best = None
-    for p in cands:
-        x, y = divmod(p, 1000)
-        for dx, dy in ((4, 0), (2, 2), (2, -2)):
-            line = [(x + dx * i) * 1000 + y + dy * i for i in range(n)]
-            if all(q in cands for q in line):
-                cost = sum((q // 1000 - nx) ** 2 + (q % 1000 - ny) ** 2 for q in line) + (0 if dy == 0 else 40)
-                if not best or cost < best[0]:
-                    best = (cost, line)
-    return best[1] if best else None
-
-
-def plan_arrange(isl):
-    """{kind: [slot pos]}: 金矿 fill the island from the top row down, 兵工厂 from the bottom up, 造船厂 a line
-    near where they are. Rows fill from the middle of the island outwards."""
-    movable = {p for p, u in isl.units.items()
-               if str(u["group"]).startswith("army") or u["group"] in [KINDS[k] for k, _ in ARRANGE]}
-    ys = sorted(p % 1000 for p in isl.ground)
-
-    def tip(rows):      # middle x of the island's first rows from one end
-        xs = [p // 1000 for p in isl.ground if p % 1000 in rows]
-        return sum(xs) / len(xs) if xs else 0
-    ends = {"top": tip(set(ys[:40])), "bottom": tip(set(ys[-40:]))}
-    plan, keep_off = {}, set()
-    for kind, where in ARRANGE:
-        mine = [(p, u) for p, u in isl.units.items() if u["group"] == KINDS[kind]]
-        if not mine:
-            continue
-        u = mine[0][1]
-        if where == "row":
-            near = (sum(p // 1000 for p, _ in mine) / len(mine), sum(p % 1000 for p, _ in mine) / len(mine))
-            slots = row_slots(isl, u, len(mine), movable, keep_off, near)
-        else:
-            # rows from that end, kept close to the tip so the block stays compact
-            sign, cx = (1 if where == "top" else -1), ends[where]
-            slots = pick_slots(isl, u, len(mine), lambda p: (sign * (p % 1000) + abs(p // 1000 - cx) / 2,
-                                                             abs(p // 1000 - cx)), movable, keep_off)
-        if not slots:
-            log(f"tools: arrange {kind}: no room for {len(mine)} in one block")
-            continue
-        plan[kind] = slots
-        for s in slots:
-            keep_off |= set(foot(s, u["w"], u["h"]))
-    return plan
-
-
-def dist2(p, q):
-    return (p // 1000 - q // 1000) ** 2 + (p % 1000 - q % 1000) ** 2
-
-
-def match(units, slots):
-    """{unit id: slot} for [(pos, unit)]: one already on a slot keeps it; the rest pair up shortest distance first,
-    which keeps the total walk short."""
-    out, open_ = {}, set(slots)
-    for p, u in units:
-        if p in open_:
-            out[u["id"]] = p
-            open_.discard(p)
-    pairs = sorted((dist2(p, s), u["id"], s) for p, u in units if u["id"] not in out for s in open_)
-    for _, uid, s in pairs:
-        if uid not in out and s in open_:
-            out[uid] = s
-            open_.discard(s)
-    return out
-
-
-def assign(isl, kind, slots):
-    """Highest level on the first slots (the block's outer end), each level next to its own; within a level the
-    nearest ones take the slots, so few move."""
-    mine = sorted(((p, u) for p, u in isl.units.items() if u["group"] == KINDS[kind]), key=lambda pu: -pu[1]["level"])
-    out, at = {}, 0
-    for lv in sorted({u["level"] for _, u in mine}, reverse=True):
-        band = [(p, u) for p, u in mine if u["level"] == lv]
-        out.update(match(band, slots[at:at + len(band)]))
-        at += len(band)
-    return out
-
-
-def move_unit(b, uid, pos):
-    """Drag unit uid so it stands on tile pos. Both ends are panned into view first. True when it landed there."""
-    for _ in range(3):
-        i = next((j for j in all_buildings(b) if j["id"] == uid), None)
-        if not i:
-            return False
-        if i["pos"] == pos:
-            return True
-        dst = evaluate(b, f"({TILE_JS})([{pos}])")[0]
-        grab = clear_point(b, i)
-        inside = lambda q: 60 < q[0] < 1450 and 100 < q[1] < 780     # clear of the HUD's side columns too
-        if grab and bot.on_map(*grab) and bot.on_map(*dst) and inside(grab) and inside(dst):
-            for tap in (False, True):   # a decoration moves only once a tap has selected it
-                if tap:
-                    b.click(*grab, wait=0.8)
-                drag(b, grab, (dst[0] + grab[0] - int(i["x"]), dst[1] + grab[1] - int(i["y"])))
-                time.sleep(0.6)
-                now = next((j for j in all_buildings(b) if j["id"] == uid), None)
-                if not now or now["pos"] != i["pos"]:
-                    break
-            if tap:
-                b.close_popups()
-            return bool(now and now["pos"] == pos)
-        mx, my = (i["x"] + dst[0]) / 2, (i["y"] + dst[1]) / 2
-        if not scene.drag_map(b, max(-500, min(500, 800 - mx)), max(-280, min(280, 430 - my))):
-            return False
-        time.sleep(0.4)
-    return False
-
-
-HOP = (36, 24)      # tiles (x, y) one drag can cover with both ends on screen: about 28 px and 20 px a tile
-
-
-class Sim:
-    """The island's occupancy, changed move by move while a plan is worked out."""
-
-    def __init__(self, isl):
-        self.isl = isl
-        self.unit = {u["id"]: u for u in isl.units.values()}
-        self.at = {u["id"]: p for p, u in isl.units.items()}
-        self.tile = {}          # tile -> unit id, or "" for something that never moves
-        for t, owner in isl.own.items():
-            self.tile[t] = isl.units[owner]["id"] if owner in isl.units else ""
-
-    def free(self, uid, pos, keep_off=()):
-        u = self.unit[uid]
-        land, banned = self.isl.terrain(u), self.isl.no_build.get(u["group"], ())
-        return all(t in land and t not in banned and t not in keep_off and self.tile.get(t) in (None, uid)
-                   for t in foot(pos, u["w"], u["h"]))
-
-    def blockers(self, uid, pos):
-        u = self.unit[uid]
-        return {self.tile[t] for t in foot(pos, u["w"], u["h"]) if self.tile.get(t) not in (None, uid)}
-
-    def move(self, uid, pos):
-        u = self.unit[uid]
-        for t in foot(self.at[uid], u["w"], u["h"]):
-            self.tile.pop(t, None)
-        for t in foot(pos, u["w"], u["h"]):
-            self.tile[t] = uid
-        self.at[uid] = pos
-
-    def route(self, uid, slot):
-        """slot, or free stops on the way to it when it is more than a screen away; None when there is no way."""
-        stops, here = [], self.at[uid]
-        for _ in range(5):
-            if abs(slot // 1000 - here // 1000) <= HOP[0] and abs(slot % 1000 - here % 1000) <= HOP[1]:
-                return stops + [slot]
-            near = [p for p in self.isl.terrain(self.unit[uid]) if self.free(uid, p)
-                    and abs(p // 1000 - here // 1000) <= HOP[0] and abs(p % 1000 - here % 1000) <= HOP[1]]
-            nxt = min(near, key=lambda p: dist2(p, slot), default=None)
-            if nxt is None or dist2(nxt, slot) >= dist2(here, slot):
-                return None
-            stops.append(nxt)
-            here = nxt
-        return None
-
-
-def plan_moves(isl, targets, keep_off, fixed=()):
-    """Every drag, in order, that brings each unit to its slot: [(unit id, tile)]. A unit whose slot is free goes
-    straight there, nearest to the last drag first so the map pans little. When none is free, a unit in the way
-    steps aside onto a spare tile off every slot; one with a slot of its own comes back to it later. Units in fixed,
-    and units with no way to their slot, are left where they are."""
-    sim = Sim(isl)
-    pending = {uid: s for uid, s in targets.items() if uid in sim.at and sim.at[uid] != s and uid not in fixed}
-    moves, last = [], None
-
-    def go(uid, path):
-        nonlocal last
-        for p in path:
-            moves.append((uid, p))
-            sim.move(uid, p)
-        last = path[-1]
-
-    for _ in range(4 * len(pending) + 10):
-        if not pending:
-            break
-        near = lambda uid: dist2(last, sim.at[uid]) if last is not None else 0
-        ready = sorted((uid for uid, s in pending.items() if sim.free(uid, s)), key=near)
-        if ready:
-            uid = ready[0]
-            path = sim.route(uid, pending.pop(uid))
-            if path:
-                go(uid, path)
-            continue
-        uid = min(pending, key=near)
-        stuck = True
-        for o in sim.blockers(uid, pending[uid]):
-            if o == "" or o in fixed:
-                break
-            ou = sim.unit[o]
-            avoid = keep_off | set(foot(pending[uid], sim.unit[uid]["w"], sim.unit[uid]["h"]))
-            spots = [p for p in isl.terrain(ou) if sim.free(o, p, avoid)]
-            spot = min(spots, key=lambda p: dist2(p, sim.at[o]), default=None)
-            path = spot is not None and sim.route(o, spot)
-            if not path:
-                break
-            go(o, path)
-            stuck = False
-        if stuck:
-            pending.pop(uid)
-    return moves
-
-
-def run_moves(b, targets, keep_off, what):
-    """Plan, then drag. A drag that fails marks its unit as fixed and the rest is planned again from a fresh read."""
-    fixed = set()
-    for _ in range(4):
-        moves = plan_moves(Island(b), targets, keep_off, fixed)
-        if not moves:
-            break
-        log(f"tools: arrange {what}: {len(moves)} drags planned")
-        for uid, pos in moves:
-            b.check()
-            if not move_unit(b, uid, pos):
-                fixed.add(uid)
-                b.close_popups()
-                break
-        else:
-            break
-    isl = Island(b)
-    done = sum(isl.by_id.get(u) == s for u, s in targets.items())
-    log(f"tools: arrange {what}: {done}/{len(targets)} in place" + (f", {len(fixed)} would not move" if fixed else ""))
-
-
-def arrange(b):
-    isl = Island(b)
-    plan = plan_arrange(isl)
-    keep_off, targets = set(), {}
-    for kind, slots in plan.items():
-        u = next(u for u in isl.units.values() if u["group"] == KINDS[kind])
-        keep_off |= {t for s in slots for t in foot(s, u["w"], u["h"])}
-        targets.update(assign(isl, kind, slots))
-    run_moves(b, targets, keep_off, "建筑")
-    for kind in FACTORY:
-        isl = Island(b)
-        t = troop_plan(isl, kind, keep_off)
-        if t:
-            u = isl.units[isl.by_id[next(iter(t))]]
-            run_moves(b, t, keep_off | {q for s in t.values() for q in foot(s, u["w"], u["h"])}, kind)
-
-
-def troop_plan(isl, kind, keep_off):
-    """{unit id: slot}: troops in rows, read like text from the top, highest level first, so each level sits
-    together. 战车 start under the 金矿, 船 gather round the 造船厂. A unit already on a slot of its level stays."""
-    have = [(p, u) for p, u in isl.units.items() if u["group"] == KINDS[kind]]
-    if not have:
-        return {}
-    u = have[0][1]
-    movable = {p for p, v in isl.units.items() if v["group"] == u["group"]}
-    cands = [p for p in isl.terrain(u) if isl.fits(u, p, movable, keep_off)]
-    if kind == "船":
-        yards = [p for p, v in isl.units.items() if v["group"] == KINDS[FACTORY[kind]]] or [p for p, _ in have]
-        cx, cy = sum(p // 1000 for p in yards) / len(yards), sum(p % 1000 for p in yards) / len(yards)
-        order = lambda p: (p // 1000 - cx) ** 2 + (p % 1000 - cy) ** 2
-    else:       # between the 金矿 block and the 兵工厂 block when there is room, under the 金矿 otherwise
-        top = max((p % 1000 for p, v in isl.units.items() if v["group"] == KINDS["金矿"]), default=0) + 2
-        low = min((p % 1000 for p, v in isl.units.items() if v["group"] in (KINDS["兵工厂"], KINDS["飞机厂"])),
-                  default=999)
-        if sum(top < p % 1000 < low for p in cands) >= len(have):
-            cands = [p for p in cands if top < p % 1000 < low]
-        order = lambda p: (p % 1000, p // 1000)
-    slots, used = [], set()
-    for p in sorted(cands, key=order):
-        tiles = foot(p, u["w"], u["h"])
-        if used.isdisjoint(tiles):
-            slots.append(p)
-            used |= set(tiles)
-            if len(slots) == len(have):
-                break
-    slots.sort(key=lambda p: (p % 1000, p // 1000))
-    return assign(isl, kind, slots)
-
 
 JOBS = {f"merge:{k}": (lambda b, k=k: merge_building(b, k)) for k in BUILDABLE}
 JOBS.update({f"merge:{k}": (lambda b, k=k: merge_troops(b, (k,))) for k in FACTORY})
@@ -1314,7 +1048,6 @@ JOBS["clean:all"] = lambda b: merge_troops(b, tuple(FACTORY))
 JOBS["merge:all"] = merge_all
 JOBS.update({f"build:{k}": (lambda b, k=k: build_kind(b, k)) for k in BUILDABLE})
 JOBS["train:all"] = train_all
-JOBS["arrange:island"] = arrange
 JOBS["expand:island"] = expand
 JOBS["latest:rts"] = lambda b: scene.rts_play(b, "latest")
 JOBS["prev:rts"] = lambda b: scene.rts_play(b, "prev")

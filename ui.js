@@ -52,18 +52,27 @@
   };
   const path = n => { const a = []; for (let p = n; p && p.parent && a.length < 6; p = p.parent) a.unshift(p.name); return a.join('/'); };
   const u = cc.find('UICanvas'), wins = [];
+  let topWin = null;      // the node of the last window in wins: its buttons carry top
+
   for (const l of ['UILayer', 'PopLayer', 'BattleLayer', 'UIAlert']) {
     const layer = u && u.getChildByName(l);
     if (!layer) continue;
     for (const w of layer.children) if (w.activeInHierarchy) {
       const c = w.getChildByName('CONTENT');
       wins.push(c ? (c.children.find(x => x.active) || w).name : w.name);
+      topWin = w;
     }
   }
+  // TipsLayer holds the passing tips, and also panels the game pushes over everything (AllianceInvitePanel, a
+  // 邀请迁城 that takes every tap): those have a close button
+  const tl = u && u.getChildByName('TipsLayer');
+  if (tl) for (const w of tl.children)
+    if (w.activeInHierarchy && w.getComponentsInChildren(cc.Button).some(b => /^btn_?close$/i.test(b.node.name))) { wins.push(w.name); topWin = w; }
   // the game's message boxes (确认使用… 取消/确定) sit in their own node under the scene, outside UICanvas
   const boxes = cc.director.getScene().children.filter(c => c !== u && c.name !== 'Canvas' && c.activeInHierarchy)
     .map(c => c.getComponentInChildren('MsgBoxComponent')).filter(m => m && m.node.activeInHierarchy).map(m => m.node);
-  for (const m of boxes) wins.push('MsgBox');
+  for (const m of boxes) { wins.push('MsgBox'); topWin = m; }
+  const inTop = n => { for (let p = n; p; p = p.parent) if (p === topWin) return true; return false; };
   const out = [];
   for (const root of [u, cc.find('Canvas'), ...boxes]) {
     if (!root) continue;
@@ -74,7 +83,7 @@
       if (!s) continue;
       const clip = clipped(n), on = s[0] >= r.left && s[0] <= r.right && s[1] >= r.top && s[1] <= r.bottom && !clip;   // off-screen map buttons too
       // checked: a tick box's or tab's state (cc.Toggle is a cc.Button), null for plain buttons
-      out.push({name: n.name, text: texts(n), layer: boxes.includes(root) ? 'MsgBox' : layerOf(n), path: path(n), red: redCell(n), on, clip, x: s[0], y: s[1],
+      out.push({name: n.name, text: texts(n), layer: boxes.includes(root) ? 'MsgBox' : layerOf(n), path: path(n), top: !!topWin && inTop(n), red: redCell(n), on, clip, x: s[0], y: s[1],
                 checked: b instanceof cc.Toggle ? b.isChecked : null});
     }
   }
