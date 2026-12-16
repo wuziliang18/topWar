@@ -449,7 +449,7 @@ class Bot:
         self.run_step("expand", self.expand, seconds=tools.EXPAND_BUDGET + STEP_SECONDS)
         for name, fn in (("collect", scene.collect), ("tasks", scene.claim_tasks), ("bounty", scene.bounty), ("rally", scene.auto_rally), ("radar", scene.radar), ("gather", scene.gather), ("castle cos", scene.castle_cos), ("hunt", scene.hunt), ("truck", scene.truck), ("treasure", scene.treasure_shop), ("mine", scene.mine_cave), ("adventure", scene.adventure), ("rts", scene.rts_farm),
                          ("red dots", scene.red_dot_sweep), ("hero recruit", scene.hero_recruit), ("hero upstar", scene.hero_upstar), ("talent", scene.talent), ("counter", scene.counter_study),
-                         ("alliance", scene.alliance), ("chat reward", scene.chat_reward), ("donate", scene.alliance_donate), ("build donate", scene.alliance_build_donate), ("mail", scene.mail),
+                         ("alliance", scene.alliance), ("chat reward", scene.chat_reward), ("ruin item", scene.ruin_item), ("donate", scene.alliance_donate), ("build donate", scene.alliance_build_donate), ("mail", scene.mail),
                          ("bag", scene.use_bag_items),      # after alliance gifts and mail, which fill the bag
                          ("strengthen", scene.strengthen),  # after the bag merged parts
                          ("merge", lambda b: b.merge_all()), ("hq tech", scene.hq_tech), ("hero skills", scene.hero_skills), ("card", scene.card_watch),

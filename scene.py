@@ -956,6 +956,82 @@ def alliance_build_donate(b):
     close_popups(b)
 
 
+RUIN_ITEM_JS = """(() => {
+  // the 遗迹道具 dialog (联盟领地 → 遗迹 → our 远古遗迹-道具 → 遗迹道具): one item a period, the rows' names, whether
+  // one is taken (已领取) and the time left in the period
+  const dlg = cc.find('UICanvas/PopLayer/UIFrameDialog2'), sv = dlg && dlg.getComponentsInChildren(cc.ScrollView)
+    .find(v => v.node.name === 'rewardScrollView');
+  if (!sv) return null;
+  const text = n => n.getComponentsInChildren(cc.Label).filter(l => l.node.activeInHierarchy).map(l => l.string);
+  const rows = sv.content.children.map(r => text(r));
+  const left = text(dlg).find(t => /^\\d+:\\d\\d:\\d\\d$/.test(t)) || '';
+  return {rows: rows.map(t => t.find(x => /[\\u4e00-\\u9fa5]/.test(x)) || ''), taken: rows.some(t => t.includes('已领取')), left};
+})()"""
+RUIN_ITEM_PICK = "大体力药剂"      # the player's pick of the 遗迹道具 (50 体力)
+_ruin_item_next = 0.0           # when the 遗迹道具 is looked at again: the period's end once this one's item is taken
+
+
+def ruin_item(b):
+    """联盟领地 → 遗迹 → the alliance's 远古遗迹-道具 (in whichever 1/2/3级遗迹 list it shows) → 遗迹道具: claim
+    RUIN_ITEM_PICK, one item a period. Taken already (by us or by hand): looked at again when the period ends."""
+    global _ruin_item_next
+    if time.time() < _ruin_item_next:
+        return
+    _ruin_item_next = time.time() + 3600        # not found, or the dialog not read: again in an hour
+    close_popups(b)
+    a = find(b, "hud", name="btnAlliance")
+    if not a or "AllianceMainPanelNew" not in press(b, a, wait=1.2):
+        return
+    c = next((i for i in buttons(b, "win") if i["text"].startswith("联盟领地")), None)
+    t = c and "AllianceTerritoryMainPanel" in press(b, c, wait=1.5) and find(b, "win", name="toggle4")
+    if not t:
+        return close_popups(b)
+    press(b, t, wait=1.5)
+    got = None
+    ruin = lambda: next((i for i in buttons(b, "win") if i["name"] == "funsBtn" and "遗迹道具" in i["text"]), None)
+    dialog = lambda: b.p.call("Runtime.evaluate", expression=RUIN_ITEM_JS, returnByValue=True)["result"].get("value")
+    for k in ("toggle1", "toggle2", "toggle3"):
+        f = ruin()
+        if not f:
+            lv = next((i for i in buttons(b, "win") if i["name"] == k and "FortressListsPanel" in i["path"]), None)
+            if lv:
+                press(b, lv, wait=1.2)
+            f = ruin()
+        if not f:
+            continue
+        press(b, f, wait=1.5)
+        v = dialog()
+        if not v:
+            got = "遗迹道具 dialog not read"
+            break
+        m = re.match(r"(\d+):(\d+):(\d+)", v["left"])
+        period = m and int(m[1]) * 3600 + int(m[2]) * 60 + int(m[3]) + 60
+        if v["taken"]:
+            if m:
+                _ruin_item_next = time.time() + period
+            got = f"taken already, next in {v['left']}"
+            break
+        if RUIN_ITEM_PICK not in v["rows"]:
+            got = f"no {RUIN_ITEM_PICK} in {v['rows']}"
+            break
+        path = f"/content/{v['rows'].index(RUIN_ITEM_PICK)}/New Layout/btnReceive"
+        btn = next((i for i in read(b)["buttons"] if i["path"].endswith(path)), None)
+        if btn and not btn["on"]:
+            scroll_into_view(b, btn, buttons(b, "win"))
+            btn = next((i for i in buttons(b, "win") if i["path"].endswith(path)), None)
+        if btn and btn["on"]:
+            press(b, btn, wait=1.5)
+            v2 = dialog()
+            got = f"claimed {RUIN_ITEM_PICK}" if not v2 or v2["taken"] else f"tapped {RUIN_ITEM_PICK}, not taken"
+            if m and (not v2 or v2["taken"]):
+                _ruin_item_next = time.time() + period
+        else:
+            got = f"{RUIN_ITEM_PICK} 领取 not on screen"
+        break
+    log(f"ruin item: {got or '遗迹道具 not found'}")
+    close_popups(b)
+
+
 BOUNTY_EVERY = 900
 _bounty_last = 0.0
 
@@ -3759,27 +3835,47 @@ def map_order_watch(b):
 
 
 ASK_PICK_JS = """(() => {
-  // the 请求帮助 item picked in AllianceHelpSelectPanel_New (_CurrItemId → ALLIANCE_HELP row): help_type 2 is 金币
+  // the 请求帮助 item picked in AllianceHelpSelectPanel_New (_CurrItemId → ALLIANCE_HELP row): [help_type,
+  // reward_param, rewards_num as the HUD shows it]. help_type 1 an item, 2 金币, 3 troops (reward_param 101 陆军, 201 海军, 301 空军); the row is the
+  // one for the commander's level
   const C = cc.js._registeredClassNames['AllianceHelpSelectPanel_New'];
   const c = C && cc.director.getScene().getComponentsInChildren(C).find(x => x.node.activeInHierarchy);
   if (!c || !c._CurrItemId) return null;
   const T = __require('TableManager').TABLE, N = __require('TableName').TableName;
   const r = T.getTableDataById(N.ALLIANCE_HELP, String(c._CurrItemId)) || {};
-  return r.help_type || null;
+  return r.help_type ? [r.help_type, r.reward_param, __require('GameTools').default.GetLargeNumberShow(r.rewards_num)] : null;
 })()"""
 
 
 def ask_help(b):
-    """联盟帮助's 请求帮助 (one request open at a time, 10 a day): pick 金币 and send. Tapping an item picks it; the
-    pick is read from the panel (ASK_PICK_JS), the 金币 item has no question tip to read."""
+    """联盟帮助's 请求帮助 (one request open at a time, 10 a day): troops (the player: at 55 金币 is 2.38bb, a minute of
+    the 金矿; 核心建筑设计图 19), of the kind whose store has the most free room (tools.store_free; 空军 when none read).
+    Tapping an item picks it; the pick is read from the panel (ASK_PICK_JS)."""
+    import tools
+    free = {k: tools.store_free(k) for k in ("战车", "船", "飞机")}
+    kind = max(free, key=lambda k: free[k] if free[k] is not None else -1) if any(v is not None for v in free.values()) else "飞机"
+    want = [3, {"战车": 101, "船": 201, "飞机": 301}[kind]]
     r = find(b, "win", name="btnAskHelp")
     if not r or "AllianceHelpSelectPanel_New" not in press(b, r, wait=1.5):
         return False
+    coin, pick = None, None     # the 金币 item's amount, logged with the gold held (the player compares them)
+    picked = lambda: b.p.call("Runtime.evaluate", expression=ASK_PICK_JS, returnByValue=True)["result"].get("value") or []
     for i in [i for i in buttons(b, "win") if i["name"] == "PropItem"]:
         b.click(i["x"], i["y"], wait=0.6)
-        if b.p.call("Runtime.evaluate", expression=ASK_PICK_JS, returnByValue=True)["result"].get("value") == 2:
+        v = picked()
+        if v[:1] == [2]:
+            coin = v[2]
+        if v[:2] == want:
+            pick = (i, v[2])
+    if pick:
+        b.click(pick[0]["x"], pick[0]["y"], wait=0.6)
+        if picked()[:2] == want:
+            gold = b.p.call("Runtime.evaluate", expression="__require('GameTools').default.GetLargeNumberShow("
+                            "__require('DataCenter').DATA.UserData._resourceData._coin)", returnByValue=True)["result"].get("value")
+            log(f"alliance: 请求帮助 {kind} x{pick[1]}, the 金币 item {coin or 'not read'}, gold held {gold}")
             d = find(b, "win", name="dazaoBtn")
-            return bool(d) and "AllianceHelpSelectPanel_New" not in press(b, d, wait=1.5)
+            return bool(d) and "AllianceHelpSelectPanel_New" not in press(b, d, wait=1.5) and kind
+    log(f"alliance: 请求帮助 {kind} troops not picked" if pick else f"alliance: no 请求帮助 item for {kind} troops")
     close_popups_until(b, "AllianceHelpPanel_New2")
     return False
 
@@ -3814,8 +3910,9 @@ def alliance(b):
             press(b, r, wait=1.5)
             close_popups_until(b, "AllianceHelpPanel_New2")
             done.append("领取奖励")
-        if card == "联盟帮助" and ask_help(b):
-            done.append("请求帮助 金币")
+        kind = card == "联盟帮助" and ask_help(b)
+        if kind:
+            done.append(f"请求帮助 {kind}")
         rare = find(b, "win", name="toggle2", text="稀有礼物") if card == "联盟礼物" else None
         if rare:        # 稀有礼物, other members' gift-pack purchases: free to take, on their own tab
             press(b, rare, wait=1.0)
