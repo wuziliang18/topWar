@@ -180,6 +180,36 @@ BUTTON_JS = r"""
   const setWrap = document.createElement('div');
   setWrap.style.cssText = 'position:relative';
   setWrap.appendChild(setBtn); setWrap.appendChild(panel); jobs.appendChild(setWrap);
+  // 部件: parts.js's plan (what each 军火库 slot lacks, in 3级 parts); read on open, shows only.
+  const partBtn = document.createElement('button');
+  partBtn.textContent = '部件 ▾';
+  partBtn.style.cssText = setBtn.style.cssText;
+  const partPanel = document.createElement('div');
+  partPanel.style.cssText = panel.style.cssText + ';font-weight:normal';
+  const paintParts = () => {
+    try {
+      const { ore, boxes, stones, can3, rows, todo } = __PARTS_PLAN_JS__;
+      const cell = 'padding:2px 8px;border-bottom:1px solid #eee';
+      let h = '<b>材料</b><div>矿石残渣 ' + ore + '，可造 1 级宝箱 ' + boxes + ' 个</div><div>' +
+        stones.map(s => s[0] + ' ' + s[1]).join('、') + '，可造 3 级件 ' + can3 + ' 个</div>';
+      h += '<b style="margin-top:6px">先造</b>' + (todo.length ? '<div>' + todo.slice(0, 3).map((r, i) => (i + 1) + '. ' + r.name +
+        '（' + r.army + '槽' + r.pos + ' ' + r.lv + '→' + (r.lv + 1) + '，差 ' + r.lack + ' 个 3 级）').join('<br>') + '</div>' : '<div>无</div>');
+      h += '<table style="border-collapse:collapse;margin-top:6px"><tr><th style="' + cell + '">兵种</th><th style="' + cell +
+        '">槽</th><th style="' + cell + '">部件</th><th style="' + cell + '">差 3 级件</th></tr>' + rows.map(r =>
+        '<tr><td style="' + cell + '">' + r.army + '</td><td style="' + cell + '">' + r.pos + '</td><td style="' + cell + '">' +
+        r.name + (r.lv ? ' ' + r.lv + ' 级' : '') + '</td><td style="' + cell + '">' +
+        (r.lack === null ? '-' : r.lack === 0 ? '可升' : r.lack) + '</td></tr>').join('') + '</table>';
+      partPanel.innerHTML = h;
+    } catch (e) { partPanel.textContent = '读不到部件数据：' + e; }
+  };
+  partBtn.onclick = () => {
+    const open = partPanel.style.display === 'none';
+    if (open) paintParts();
+    partPanel.style.display = open ? 'flex' : 'none';
+  };
+  const partWrap = document.createElement('div');
+  partWrap.style.cssText = 'position:relative';
+  partWrap.appendChild(partBtn); partWrap.appendChild(partPanel); jobs.appendChild(partWrap);
   // the gold the 金矿 make a minute, the game's own figure (UserData.getPerSecondCoin), in the HUD's units
   const coin = document.createElement('span');
   coin.style.cssText = 'font:bold 13px sans-serif;color:#b8860b;margin-left:6px';
@@ -249,7 +279,8 @@ BUTTON_JS = r"""
 """.replace("__JOB_ACT_NAMES__", json.dumps(JOB_ACT_NAMES, ensure_ascii=False)) \
     .replace("__JOB_KIND_NAMES__", json.dumps(JOB_KIND_NAMES, ensure_ascii=False)) \
     .replace("__CFG_ROWS__", json.dumps(CFG_ROWS, ensure_ascii=False)) \
-    .replace("__CFG_SWITCHES__", json.dumps(CFG_SWITCHES, ensure_ascii=False))
+    .replace("__CFG_SWITCHES__", json.dumps(CFG_SWITCHES, ensure_ascii=False)) \
+    .replace("__PARTS_PLAN_JS__", open(os.path.join(D, "parts.js")).read())
 # an open page keeps its buttons until BUTTON_JS changes: the version is the script's hash, so a bot restart with
 # a changed menu replaces them without a page reload
 BUTTON_VER = hashlib.sha1(BUTTON_JS.encode()).hexdigest()[:12]
@@ -450,7 +481,8 @@ class Bot:
         for name, fn in (("collect", scene.collect), ("tasks", scene.claim_tasks), ("bounty", scene.bounty), ("rally", scene.auto_rally), ("radar", scene.radar), ("gather", scene.gather), ("castle cos", scene.castle_cos), ("hunt", scene.hunt), ("truck", scene.truck), ("treasure", scene.treasure_shop), ("mine", scene.mine_cave), ("adventure", scene.adventure), ("rts", scene.rts_farm),
                          ("red dots", scene.red_dot_sweep), ("hero recruit", scene.hero_recruit), ("hero upstar", scene.hero_upstar), ("talent", scene.talent), ("counter", scene.counter_study),
                          ("alliance", scene.alliance), ("chat reward", scene.chat_reward), ("ruin item", scene.ruin_item), ("donate", scene.alliance_donate), ("build donate", scene.alliance_build_donate), ("mail", scene.mail),
-                         ("bag", scene.use_bag_items),      # after alliance gifts and mail, which fill the bag
+                         ("parts", scene.make_parts), ("element", scene.element_up),
+                         ("bag", scene.use_bag_items),      # after alliance gifts and mail and the parts made, which fill the bag
                          ("strengthen", scene.strengthen),  # after the bag merged parts
                          ("merge", lambda b: b.merge_all()), ("hq tech", scene.hq_tech), ("hero skills", scene.hero_skills), ("card", scene.card_watch),
                          ("train", lambda b: b.train_all()), ("airdrop", scene.secret_airdrop)):

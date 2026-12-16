@@ -3255,6 +3255,146 @@ def swap_parts(b, troop):
     return done
 
 
+PARTS_PLAN_JS = open(os.path.join(D, "parts.js")).read()   # also the page's 部件 panel
+PRODUCT_POS_JS = """(id => {
+  // the 强化部件 factory's list: the recipe's screen spot, whether it is inside the list's view, the one picked
+  const p = cc.director.getScene().getComponentInChildren('ProductionFactoryPanelNew');
+  if (!p || !p.node.activeInHierarchy) return null;
+  const r = cc.game.canvas.getBoundingClientRect(), d = cc.view.getDesignResolutionSize();
+  const sc = n => { const cam = cc.Camera.findCamera(n), box = n.getBoundingBoxToWorld(), cw = cam.node.convertToWorldSpaceAR(cc.v2(0, 0)),
+                          k = cam.zoomRatio * r.height / d.height;
+    return [r.left + r.width / 2 + (box.x - cw.x) * k, r.left + r.width / 2 + (box.xMax - cw.x) * k,
+            r.top + r.height / 2 - (box.y + box.height / 2 - cw.y) * k]; };
+  const c = p._itemList.find(x => x.Data.id === id), v = sc(p.ItemContent.parent);
+  if (!c) return { cur: p._currProduct && p._currProduct.id };
+  const s = sc(c.node), x = (s[0] + s[1]) / 2;
+  // the list is wider than the game's canvas: what lies past the canvas edge is cut off too
+  const half = cc.view.getVisibleSize().width / 2 * r.height / d.height, mid = r.left + r.width / 2;
+  const lo = Math.max(v[0], mid - half), hi = Math.min(v[1], mid + half);
+  return { x: Math.round(x), y: Math.round(s[2]), in: x > lo + 20 && x < hi - 20, cur: p._currProduct && p._currProduct.id };
+})"""
+PARTS_EVERY = 3600
+PARTS_MAX = 20       # makes a visit at most; the rest next hour
+_parts_last = 0.0
+
+
+def make_parts(b):
+    """强化部件 factory (the map's BtnStrengthen): 1级强化部件宝箱 from 矿石残渣 (200 each, a random 1级 part), then
+    3级 parts from the four stones (one each), the kind of PARTS_PLAN_JS's first todo slot, picked again after each.
+    500 gold a make; no diamonds. Hourly, before the bag merges parts and 强化 fits them."""
+    global _parts_last
+    if time.time() - _parts_last < PARTS_EVERY:
+        return
+    _parts_last = time.time()
+    plan = run_js(b, PARTS_PLAN_JS)
+    boxes, threes = min(plan["boxes"], PARTS_MAX), min(plan["can3"], PARTS_MAX) if plan["todo"] else 0
+    if not boxes and not threes:
+        return
+    close_popups(b)
+    if not pan_to(b, lambda: map_button(b, "BtnStrengthen")):
+        return log("parts: 强化部件 factory not on screen")
+    btn = map_button(b, "BtnStrengthen")
+    b.click(btn["x"], btn["y"], wait=2.0)
+    if "ProductionFactoryPanelNew" not in wins(b):
+        return log("parts: factory panel did not open")
+    made = []
+    for _ in range(boxes):
+        if not make_one(b, 1):
+            break
+        made.append("1级宝箱")
+    for _ in range(threes):
+        plan = run_js(b, PARTS_PLAN_JS)
+        if not plan["todo"] or plan["can3"] < 1:
+            break
+        top = plan["todo"][0]
+        if not make_one(b, top["make"]):
+            break
+        made.append(f"{top['name']}3级 for {top['army']}槽{top['pos']}")
+    log(f"parts: made {made}" if made else "parts: made nothing")
+    close_popups(b)
+
+
+def make_one(b, recipe):
+    """Pick the recipe in the factory list (dragging the list until it shows) and press 制造 once; the reward
+    window it may open is closed."""
+    import tools
+    for _ in range(4):
+        at = run_js(b, f"{PRODUCT_POS_JS}({recipe})")
+        if not at or "x" not in at:
+            return log(f"parts: recipe {recipe} not in the list")
+        if at["cur"] == recipe:
+            break
+        if at["in"]:
+            b.click(at["x"], at["y"], wait=1.0)
+            continue
+        x0, x1 = (950, 650) if at["x"] > 800 else (650, 950)
+        tools.drag(b, (x0, at["y"]), (x1, at["y"]))
+        time.sleep(1.5)      # the list coasts on after the drag
+    else:
+        return log(f"parts: could not pick recipe {recipe}")
+    go = find(b, "win", name="btnStart")
+    if not go or go["text"].strip() != "制造" or not go["on"]:
+        return log(f"parts: no 制造 button for recipe {recipe}")
+    press(b, go, wait=1.5)
+    close_popups_until(b, "ProductionFactoryPanelNew")
+    return "ProductionFactoryPanelNew" in wins(b)
+
+
+def run_js(b, expr):
+    return b.p.call("Runtime.evaluate", expression=expr, returnByValue=True)["result"].get("value")
+
+
+ELEMENT_NODES = (("爆破研究基础", "content/Item/"), ("穿透研究基础", "content/Item1/"), ("元素研究所", "topContent/leftnode/"),
+                 ("电浆研究基础", "content/Item2/"))   # 特种属性研究中心's techs, in upgrade order: 爆破 for 陆军 and 空军
+LEVEL_UP_JS = """(() => {
+  // the open 提升 window: its title and the screen spot of its level-up button (handler onBtnLevelUp), when on
+  const p = cc.director.getScene().getComponentInChildren('ElementScienceUpPop');
+  if (!p || !p.node.activeInHierarchy) return null;
+  const labels = p.node.getComponentsInChildren(cc.Label).filter(l => l.node.activeInHierarchy && l.string.trim());
+  const r = cc.game.canvas.getBoundingClientRect(), d = cc.view.getDesignResolutionSize();
+  const btn = p.node.getComponentsInChildren(cc.Button).find(x => x.node.activeInHierarchy && x.interactable &&
+    (x.clickEvents || []).some(e => e.handler === 'onBtnLevelUp'));
+  let at = null;
+  if (btn) { const cam = cc.Camera.findCamera(btn.node), box = btn.node.getBoundingBoxToWorld(), cw = cam.node.convertToWorldSpaceAR(cc.v2(0, 0)),
+                   k = cam.zoomRatio * r.height / d.height;
+    at = [Math.round(r.left + r.width / 2 + (box.center.x - cw.x) * k), Math.round(r.top + r.height / 2 - (box.center.y - cw.y) * k)]; }
+  return { title: labels.length ? labels[0].string : '', at };
+})()"""
+ELEMENT_EVERY = 6 * 3600   # without a red dot on the tower; the dot says something can be raised
+_element_last = 0.0
+
+
+def element_up(b):
+    """特种属性研究中心 (the map's BtnElementTower): raise each tech whose items are all in hand, in ELEMENT_NODES
+    order. The techs cost their own items (研究日志, 元素反应器零件), no gold or diamonds; a short one shows 获取道具
+    instead of the level-up button and is left. When the tower has a red dot, else every 6 hours."""
+    global _element_last
+    btn = map_button(b, "BtnElementTower")
+    if not btn or (not btn["red"] and time.time() - _element_last < ELEMENT_EVERY):
+        return
+    _element_last = time.time()
+    close_popups(b)
+    if not pan_to(b, lambda: map_button(b, "BtnElementTower")):
+        return log("element: 特种属性 tower not on screen")
+    btn = map_button(b, "BtnElementTower")
+    b.click(btn["x"], btn["y"], wait=2.0)
+    if "ElementSciencePanel" not in wins(b):
+        return log("element: panel did not open")
+    raised = []
+    for name, path in ELEMENT_NODES:
+        node = find(b, "win", name="ItemBtn", path=path)
+        if not node:
+            continue
+        b.click(node["x"], node["y"], wait=1.2)
+        pop = run_js(b, LEVEL_UP_JS)
+        if pop and pop["title"].startswith(name) and pop["at"]:
+            b.click(*pop["at"], wait=1.5)
+            raised.append(name)
+        close_popups_until(b, "ElementSciencePanel")
+    log(f"element: raised {raised}" if raised else "element: nothing to raise")
+    close_popups(b)
+
+
 HQ_LEVEL_JS = """(() => {
   // every tech's level in the open 作战指挥所: its LabLevel reads 33级
   const p = cc.find('UICanvas/PopLayer/HeadquartersPanelOld');
