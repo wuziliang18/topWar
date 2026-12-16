@@ -251,13 +251,14 @@ def train_capped(b):
     log(f"smart train: queued one each in capped factories {dict(queued)}")
 
 
-def train_top(b, kind):
+def train_top(b, kind, keep=0):
     """The page's 造兵 for one factory kind: one unit in every idle factory on the kind's best level now (the player:
-    a busy one or a lower one is left alone, so ten at the top with seven training queue three). Returns the note the
-    page shows when the job ends."""
+    a busy one or a lower one is left alone, so ten at the top with seven training queue three). keep: idle ones left
+    untouched (补齐 keeps one for the player's 快速制造). Returns the note the page shows when the job ends."""
     fs = buildings(b, kind)
     top = max((f["level"] for f in fs), default=0)
-    idle = [i for i in fs if i["level"] == top and i["idle"]]
+    all_idle = [i for i in fs if i["level"] == top and i["idle"]]
+    idle = all_idle[:max(0, len(all_idle) - keep)]
     pressed = set()
     for f in idle:
         btn = train_button(b, kind, f)
@@ -274,13 +275,28 @@ def train_top(b, kind):
         time.sleep(0.25)
     at_top = sum(f["level"] == top for f in fs)
     log(f"tools: train {kind}: queued {queued} of {len(idle)} idle, {at_top} at lv{top}")
-    return f"造了 {queued} 个（{top} 级 {at_top} 座，空闲 {len(idle)} 座）"
+    kept = f"，留 {len(all_idle) - len(idle)} 座" if keep else ""
+    return f"造了 {queued} 个（{top} 级 {at_top} 座，空闲 {len(all_idle)} 座{kept}）"
+
+
+def store_free(kind):
+    """Free room in the kind's store (车库、船坞、机场) at the last store_merge (each round merges the stores), or None
+    when not read yet. smart_train does not merge them first: that pans the 秘密武器 button off the map."""
+    room = scene.store_room.get(STORE[kind])
+    return sum(c - u for u, c in room) if room else None
 
 
 def smart_kinds(tops):
-    """The kinds to train in, every kind that has a factory: tanks first, then ships (the sea has room for them),
-    planes last (their store fills first). A kind that makes nothing is dropped after SMART_DRY factories."""
-    return [FACTORY[k] for k in ("战车", "船", "飞机") if tops[FACTORY[k]]]
+    """The kinds to train in: only those whose factories stand on the highest level any kind has (the player: a kind
+    a level behind is not trained, however empty its store), and only while their store has room (a full 车库 means
+    tanks enough), the one with the most free room first. A store not read since the bot started is left out: it may
+    be full. A kind that makes nothing is dropped after SMART_DRY factories."""
+    best = max(tops.values(), default=0)
+    kinds = [k for k in ("战车", "船", "飞机") if best and tops[FACTORY[k]] == best]
+    free = {k: store_free(k) for k in kinds}
+    kinds = sorted((k for k in kinds if free[k]), key=lambda k: -free[k])
+    log(f"smart train: kinds {kinds}, levels {tops}, store room {free}")
+    return [FACTORY[k] for k in kinds]
 
 
 def smart_train(b):
@@ -289,9 +305,14 @@ def smart_train(b):
     OnClickProductOrHarvest lets a tap through while free_trains counts some left); the unit stands on a free tile
     by the factory, else goes into its store. Only factories on their kind's best level train (the player: most per
     tap and per tile), in the kinds smart_kinds picks, idle ones before busy ones. Taps go on while a tap still uses
-    a free training; then the troops are merged and train_capped queues the capped factories."""
+    a free training; then the troops are merged and train_capped queues the capped factories. With no kind picked the
+    skill is kept: after a start the round's expand reads the stores, and the next round uses it."""
     if not scene.skill_ready(b, 1):
         return
+    tops = {k: max((i["level"] for i in buildings(b, k)), default=0) for k in FACTORY.values()}
+    kinds = smart_kinds(tops)
+    if not kinds:
+        return log("smart train: no kind to train, skill kept")
     s = scene.secret_skill(b, 1)
     if not s:
         return b.close_popups()
@@ -314,8 +335,7 @@ def smart_train(b):
     made = Counter()
     seen = free_trains(b)         # the player: rather tap too much than not at all, so a 0 here stops nothing
     log(f"smart train: skill used, {seen} free")
-    tops = {k: max((i["level"] for i in buildings(b, k)), default=0) for k in FACTORY.values()}
-    for kind in smart_kinds(tops):
+    for kind in kinds:
         fs = buildings(b, kind)
         top = tops[kind]
         dry = 0                 # factories in a row whose taps made nothing: the kind's store and tiles are full
@@ -1082,9 +1102,21 @@ JOBS["merge:all"] = merge_all
 JOBS.update({f"build:{k}": (lambda b, k=k: build_kind(b, k)) for k in BUILDABLE})
 JOBS["train:all"] = train_all
 JOBS.update({f"one:{k}": (lambda b, k=k: train_top(b, k)) for k in FACTORY.values()})
+
+
+def fill_kind(b, kind):
+    """补齐: upgrade_kind raises the kind to 设置 on its best level (idle ones only: a training factory cannot merge).
+    A factory kind (the page's 补齐 button) then trains a unit in every idle best-level one but one; the one left is
+    for the player's 快速制造. 金矿 has no button: queue fill:金矿 in localStorage.twbot_job."""
+    upgrade_kind(b, kind, time.time() + 3600)
+    if kind in TRAINS:
+        return train_top(b, kind, keep=1)
+
+
+JOBS.update({f"fill:{k}": (lambda b, k=k: fill_kind(b, k)) for k in UPGRADE})
 JOBS["expand:island"] = expand
-JOBS["fill:金矿"] = lambda b: upgrade_kind(b, "金矿", time.time() + 3600)   # 金矿 only, up to 设置 on their best level
 JOBS["latest:rts"] = lambda b: scene.rts_play(b, "latest")
+JOBS.update({f"hunt5:{k}": (lambda b, k=k: scene.hunt5(b, k)) for k in scene.HUNT_TYPES})   # 打野模式 till 停止
 JOBS["prev:rts"] = lambda b: scene.rts_play(b, "prev")
 JOBS.update({f"build4:{k}": (lambda b, k=k: build_kind(b, k, rounds=1)) for k in BUILDABLE})    # 4 into 1
 JOBS.update({f"merge2:{k}": (lambda b, k=k: merge_kind(b, k, limit=2)) for k in KINDS})        # two merges only

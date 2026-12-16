@@ -789,6 +789,12 @@ RALLY_REWARD_TYPES = (("战锤", "checkNode/New Layout/ShareToggle"), ("难民�
 _auto_join_until = 0.0      # when 自动加入 runs out, read off its 剩余时间: auto_rally reads the panel again by then
 
 
+def rally_done():
+    """True when every RALLY_REWARD_TYPES' 队员奖励次数 read as used up today: till then the last march queue is left
+    to 自动加入 (the player), so the 金矿 team stays home."""
+    return all(k in _rally_used_up for k, _ in RALLY_REWARD_TYPES)
+
+
 def auto_rally(b):
     """集结 → 自动加入, the game's own auto-join (free, 8 h a time; 战锤 and 难民营 give 队员奖励 and
     对决 points): kept on beside hunting, a join takes one soldier and a free queue. The ticked types are kept as the
@@ -1038,6 +1044,7 @@ HERO_PICK_JS = r"""((names) => {
   const n = items[listed.indexOf(name)];
   const cur = isCur(n);
   const sv = dlg.getComponentInChildren(cc.ScrollView), view = sv.content.parent;
+  sv.stopAutoScroll();     // a drag's fling would carry the list on past the spot reckoned below
   const ny = sv.content.convertToNodeSpaceAR(n.convertToWorldSpaceAR(cc.v2(0, 0))).y;
   sv.scrollToOffset(cc.v2(0, Math.max(0, Math.min(sv.getMaxScrollOffset().y, -ny - view.height / 2))), 0);
   const r = cc.game.canvas.getBoundingClientRect(), d = cc.view.getDesignResolutionSize();
@@ -1094,7 +1101,27 @@ def pick_heroes(b, names):
         if r["cur"]:
             close_popups_until(b, "NBattleMain")
         else:
+            # the list reuses its cells while it scrolls: the cell found before the scroll may show another hero
+            # now. Tap only once two reads 0.4 s apart put name at the same spot
+            last = None
+            for _ in range(8):
+                time.sleep(0.4)
+                r = b.p.call("Runtime.evaluate", expression=f"{HERO_PICK_JS}({json.dumps([name])})",
+                             returnByValue=True)["result"].get("value")
+                spot = r and "name" in r and (r["x"], r["y"])
+                if spot and spot == last:
+                    break
+                last = spot
+            if not r or "name" not in r:
+                close_popups_until(b, "NBattleMain")
+                continue
             b.click(r["x"], r["y"], wait=1.5)
+            b.click(heads[slot]["x"], heads[slot]["y"], wait=1.5)    # check the slot took name
+            r = find_hero(b, name)
+            close_popups_until(b, "NBattleMain")
+            if not r or not r.get("cur"):
+                log(f"march: picked {name} for slot {slot + 1}, the slot holds another hero")
+                continue
         got.append(name)
         slot += 1
     return got
@@ -1181,15 +1208,14 @@ _radar_waiting = False      # a radar 攻击 task found every queue out: gather 
 _radar_store = None         # (雷达储存任务数, its cap) at the last radar read
 RADAR_STORE_FULL = 3        # 储存任务数 this close to its cap counts as full: 主力 comes home for the radar
 # a card of the 资源田 tab, not a button in the scene: 金矿 (667, 534), 油田 (804, 534), 农田 (941, 534)
-OIL_FIELD = (804, 534, "石油")
 GOLD_FIELD = (667, 534, "金矿")
 # the gathering teams, in order: (name, 资源田 card x, y, kind, heroes). 大郎 always; the 粮食 team (to a 金矿) and
 # the 金矿 team only with 3 march queues or more. 大郎 and the 粮食 team (CAPPED_TEAMS) leave one queue free for
 # 主力's hunts. A team's heroes not home: it does not go (no one else in their place). The 粮食 and 金矿 teams take
 # the weakest troops home (weak_lineup), so 主力's stay for hunting.
-# The 金矿 team takes a queue only when it is idle (spare): recall_reason is None; recall_main calls it back like
+# The 金矿 team takes a queue only when it is idle (spare): recall_reason is None and rally_done; recall_main calls it back like
 # 主力's. It is not counted in the gathering cap
-GATHER_TEAMS = (("dalang", *OIL_FIELD, GATHER_HEROES), ("food", *GOLD_FIELD, FOOD_HEROES),
+GATHER_TEAMS = (("dalang", *GOLD_FIELD, GATHER_HEROES), ("food", *GOLD_FIELD, FOOD_HEROES),
                 ("gold", *GOLD_FIELD, GOLD_HEROES))
 CAPPED_TEAMS = ("dalang", "food")
 GATHER_RETRY = 600          # a team's heroes not home or no field found: it tries again after this long
@@ -1428,9 +1454,9 @@ def castle_cos(b):
 
 
 def gather(b):
-    """采集 on the world map by the GATHER_TEAMS: 大郎 (GATHER_HEROES) to a 油田, and with 3 march queues or more
+    """采集 on the world map by the GATHER_TEAMS: 大郎 (GATHER_HEROES) to a 金矿 (short of gold: the player), and with 3 march queues or more
     a 粮食 team (FOOD_HEROES) to a 金矿 too, or to an alliance 资料库 while one is open (library_open), and the
-    金矿 team (GOLD_HEROES) to a 金矿 while recall_reason is None.
+    金矿 team (GOLD_HEROES) to a 金矿 while recall_reason is None and rally_done.
     大郎's and the 粮食 team's marches (CAPPED_TEAMS) take at most all queues but one: that one stays for 主力's hunts.
     A team whose march is not out goes again as soon as a queue is free: the troops that came home are merged first
     (merge_home_troops), then gather_one or gather_library. Runs before hunt every round,
@@ -1460,7 +1486,7 @@ def gather(b):
             continue
         if name in CAPPED_TEAMS and gathering >= out[1] - 1:
             continue
-        if name == "gold" and recall_reason(b):
+        if name == "gold" and (recall_reason(b) or not rally_done()):
             continue
         merge_home_troops(b)
         before = {c[2] for c in march_cells(b)}
@@ -1546,7 +1572,7 @@ def gather_one(b, x, y, kind, names):
 
 
 def march_team(b, names, kind):
-    """From the open NBattleMain of a gathering march: the heroes in names, then 大郎's troops by navy_lineup or
+    """From the open NBattleMain of a gathering march: the heroes in names, then 大郎's troops by type_lineup (海军) or
     一键上阵, any other team's the weakest (weak_lineup), and 出征. True when it went."""
     heroes = pick_heroes(b, names)
     if len(heroes) < len(names):    # one is out (or on a dig): the slot left would keep the last march's hero
@@ -1554,7 +1580,7 @@ def march_team(b, names, kind):
         close_popups(b)
         return False
     if names == GATHER_HEROES:
-        went = send_march(b, guard=False, quick=not navy_lineup(b))
+        went = send_march(b, guard=False, quick=not type_lineup(b, NAVY))
     else:
         weak_lineup(b)
         march = find(b, "win", text="出征")
@@ -1660,20 +1686,20 @@ def weak_lineup(b):
     return battle_state(b)
 
 
-NAVY = 2      # armyID // 10000: 1 陆军, 2 海军, 3 空军; armyID % 1000 is the level
+LAND, NAVY = 1, 2      # armyID // 10000: 1 陆军, 2 海军, 3 空军; armyID % 1000 is the level
 
 
-def navy_lineup(b):
-    """大郎's lineup (the player): the 海军 units in reserve, highest level first, after taking off what is placed.
-    True when any went in; with none the caller falls back to 一键上阵."""
+def type_lineup(b, kind):
+    """The open NBattleMain filled with the units of kind (LAND, NAVY) in reserve, highest level first, after taking
+    off what is placed. True when any went in."""
     clear_lineup(b)
     placed = False
     for _ in range(30):
         st = battle_state(b)
-        navy = [u for u in st.get("reserve", []) if u["seen"] and u.get("army", 0) // 10000 == NAVY]
-        if st.get("full") or not navy:
+        units = [u for u in st.get("reserve", []) if u["seen"] and u.get("army", 0) // 10000 == kind]
+        if st.get("full") or not units:
             break
-        u = max(navy, key=lambda u: u["army"] % 1000)
+        u = max(units, key=lambda u: u["army"] % 1000)
         b.click(u["x"], u["y"], wait=0.5)
         placed = True
     return placed
@@ -1895,21 +1921,29 @@ def hunt_search(b, level, kind):
     return True
 
 
+def open_hunt_search(b, kind, tag):
+    """To the world map and the 搜索 panel's 敌军 tab on kind, once its 等级 row reads. False when the panel did not
+    open."""
+    to_world(b)         # a failed hunt_search closes its panel through close_popups, which goes home
+    if not open_search(b, "toggle1", "敌军"):
+        log(f"{tag}: search panel did not open")
+        return False
+    t = find(b, "win", name="toggleItemMonster", text=kind)
+    if t:
+        b.click(t["x"], t["y"], wait=0.8)
+    for _ in range(10):     # the kind's level row comes back a moment after the switch: 等级 reads empty till then
+        if re.search(r"\d", b.p.call("Runtime.evaluate", expression=LEVEL_JS, returnByValue=True)["result"].get("value") or ""):
+            break
+        time.sleep(0.3)
+    return True
+
+
 def hunt_one(b, level):
     """One attack on the nearest 黑暗军团 of level, from the world map. True when the march went, "weak" when
     hunt_march held it back, False otherwise."""
     for kind in hunt_types(b):
-        to_world(b)         # a failed hunt_search closes its panel through close_popups, which goes home
-        if not open_search(b, "toggle1", "敌军"):
-            log("hunt: search panel did not open")
+        if not open_hunt_search(b, kind, "hunt"):
             return False
-        t = find(b, "win", name="toggleItemMonster", text=kind)
-        if t:
-            b.click(t["x"], t["y"], wait=0.8)
-        for _ in range(10):     # the kind's level row comes back a moment after the switch: 等级 reads empty till then
-            if re.search(r"\d", b.p.call("Runtime.evaluate", expression=LEVEL_JS, returnByValue=True)["result"].get("value") or ""):
-                break
-            time.sleep(0.3)
         if hunt_search(b, level, kind):
             break
     else:
@@ -1929,6 +1963,204 @@ def hunt_one(b, level):
     if went is not True:
         close_popups(b)
     return went
+
+
+
+HUNT5_COST = 15             # 体力 of 攻击5次 with 琪琪 (-2 a fight): the button reads 25 without her
+HUNT5_COLLECT = 600         # seconds between two 金矿 collections while the mode runs
+HUNT5_LOOK = 15             # seconds between two looks at the march list
+HUNT5_BLIND = 3             # looks in a row without the list before the mode goes to the world map itself
+HUNT5_FAILS = 3             # sends in a row that did not go before the mode stops
+ENERGY_PANEL_JS = r"""(() => {
+  // the open 恢复体力 panel (BuyEnergyPanel): its 体力 items in the bag ([x, y, itemId, amount], the game lists them
+  // first), the 钻石 cell, its 使用 and 购买 buttons, the next 50 体力's price (DATACONFIG 5041 by today's BuyTimes)
+  const C = cc.js._registeredClassNames['BuyEnergyPanel'];
+  const p = C && cc.director.getScene().getComponentsInChildren(C).find(x => x.node.activeInHierarchy);
+  if (!p) return null;
+  const r = cc.game.canvas.getBoundingClientRect(), d = cc.view.getDesignResolutionSize();
+  const at = n => {
+    if (!n || !n.activeInHierarchy) return null;
+    const cam = cc.Camera.findCamera(n), cw = cam.node.convertToWorldSpaceAR(cc.v2(0, 0)), w = n.convertToWorldSpaceAR(cc.v2(0, 0));
+    const k = cam.zoomRatio * r.height / d.height;
+    return [Math.round(r.left + r.width / 2 + (w.x - cw.x) * k), Math.round(r.top + r.height / 2 - (w.y - cw.y) * k)];
+  };
+  const U = __require('DataCenter').DATA.UserData, e = U._energys.find(x => x._type === 1);
+  const items = (p.ItemList || []).filter(i => i !== p.SellItem && i.node.activeInHierarchy && i._ItemId)
+    .map(i => [...(at(i.PropItemNode) || [0, 0]), i._ItemId, U.getItemAmount(i._ItemId)]).filter(i => i[0] && i[3] > 0);
+  return {energy: [e.Point, e.PointMax], price: p.Price, gems: U.Resource.Gold, items,
+          sell: p.SellItem ? at(p.SellItem.ShopItem) : null, use: at(p.BtnUse), buy: at(p.BtnBuy)};
+})()"""
+
+
+def idle(b, seconds):
+    """Wait, answering the page's 停止 (b.check) every few seconds."""
+    end = time.time() + seconds
+    while time.time() < end:
+        time.sleep(3)
+        b.check()
+
+
+def energy_panel(b):
+    return b.p.call("Runtime.evaluate", expression=ENERGY_PANEL_JS, returnByValue=True)["result"].get("value")
+
+
+def refill_energy(b, need, price_max):
+    """体力 up to need from the 恢复体力 panel (the 体力 bar's +): bag items first, one at a time; with none, 50 体力 for
+    diamonds while the price is at most price_max (50, 200, 500, 500, then 1000 a buy, from 0 each day), counted in
+    b.spent for watch_diamonds. True when 体力 reached need."""
+    close_popups(b)
+    to_world(b)
+    add = find(b, "hud", name="AddEnergy")
+    if not add:
+        log("hunt5: 体力 + not on screen")
+        return False
+    b.click(add["x"], add["y"], wait=2.0)
+    for _ in range(10):
+        v = energy_panel(b)
+        if not v:
+            log("hunt5: 恢复体力 panel did not open")
+            return False
+        if v["energy"][0] >= need:
+            close_popups(b)
+            return True
+        before = v["energy"][0]
+        if v["items"]:
+            x, y, item, n = v["items"][0]
+            b.click(x, y, wait=0.8)
+            v = energy_panel(b) or v
+            if v["use"]:
+                b.click(*v["use"], wait=2.0)
+            log(f"hunt5: used 体力 item {item} ({n} in the bag)")
+        elif v["price"] <= price_max and v["gems"] >= v["price"] and v["sell"]:
+            b.click(*v["sell"], wait=0.8)
+            v = energy_panel(b) or v
+            if not v["buy"]:
+                break
+            b.click(*v["buy"], wait=2.0)
+            ok = [i for i in buttons(b, "win") if i.get("text") in ("确定", "确认")]     # the first buy of a day asks
+            if ok:
+                b.click(ok[0]["x"], ok[0]["y"], wait=2.0)
+            after = (energy_panel(b) or {}).get("energy", [before])[0]
+            if after > before:
+                b.spent += v["price"]
+            log(f"hunt5: bought 50 体力 for {v['price']} 钻石, 体力 {before} -> {after}")
+        else:
+            log(f"hunt5: no 体力 item, next 50 体力 costs {v['price']} 钻石 (max {price_max}, have {v['gems']})")
+            break
+        if (energy_panel(b) or {}).get("energy", [before])[0] <= before:
+            log("hunt5: 体力 did not rise")
+            break
+    close_popups(b)
+    e = energy(b)
+    return bool(e) and e[0] >= need
+
+
+def hunt5_one(b, kind):
+    """攻击5次 on kind at the highest level the search reaches, with 主力 (HUNT_HEROES) and 陆军 only. True when the march
+    went, "away" while 主力 is out, "weak" when the game says 毫无胜算 or there are no 陆军 units, False otherwise."""
+    if not open_hunt_search(b, kind, "hunt5"):
+        return False
+    if not hunt_search(b, 99, kind):     # the slider stops at the highest level unlocked
+        return False
+    attack = find(b, "win", name="continuousFightBtn")
+    if not attack or not safe(attack):
+        log("hunt5: no 攻击5次")
+        close_popups(b)
+        return False
+    press(b, attack, wait=2.0)
+    if march_refused(b) or "NBattleMain" not in wins(b):
+        close_popups(b)
+        return False
+    if len(pick_heroes(b, HUNT_HEROES)) < len(HUNT_HEROES):     # 主力 still out (a march of the player's too)
+        log(f"hunt5: {'/'.join(HUNT_HEROES)} not home, waiting")
+        clear_lineup(b)
+        close_popups(b)
+        return "away"
+    guard_heroes(b)
+    if not type_lineup(b, LAND):
+        log("hunt5: no 陆军 units home")
+        clear_lineup(b)
+        close_popups(b)
+        return "weak"
+    st = battle_state(b)
+    if "毫无胜算" in st.get("tip", ""):
+        log(f"hunt5: {kind} {st.get('tip')}, not sent")
+        clear_lineup(b)
+        close_popups(b)
+        return "weak"
+    went = send_march(b, guard=False, quick=False)      # guard_heroes ran above
+    if not went:
+        clear_lineup(b)
+        close_popups(b)
+    return went
+
+
+def hunt5(b, kind):
+    """打野模式, a page job until its 停止: 攻击5次 on kind (黑暗陆军, 黑暗海军, 黑暗空军) at its highest level with 主力 and
+    tanks, the next one only once the mode's last hunt march is home and a queue is free (主力 out on a march of the
+    player's: hunt5_one reads "away"); 体力 from bag items, else bought with diamonds up to 设置's price;
+    the 金矿 collected every HUNT5_COLLECT. Nothing else runs meanwhile. Ends when 体力 cannot be had, the enemy is
+    too strong, or HUNT5_FAILS sends in a row did not go."""
+    import tools
+    price_max = tools.setting(b, "hunt5_buy_max")
+    sent, fails, blind, collected, note = 0, 0, 0, 0.0, None
+    hunt_id = ""        # marchId of the mode's hunt out; "" while not known (on start, or not read after a send)
+    while True:
+        if time.time() - collected > HUNT5_COLLECT:
+            collect(b)
+            to_world(b)
+            collected = time.time()
+        # read the march list as it is: a window the player opened over the world map stays open
+        cells, out = march_cells(b), march_out(b)
+        if out is None or out[0] and not cells:     # not on the world map, or the list hidden: no send, no buy
+            blind += 1
+            if blind >= HUNT5_BLIND:
+                close_popups(b)
+                to_world(b)
+                blind = 0
+            idle(b, HUNT5_LOOK)
+            continue
+        blind = 0
+        # the mode's hunt out: wait till it is home. A join of 自动加入 or a 卡车 out does not hold the next send.
+        # With its id not known, any march but a gathering one holds it; a 资料库 march reads as no gathering one,
+        # so the teams' own marches (team_ids) are left out
+        teams = set(team_ids().values())
+        if hunt_id and hunt_id not in {c[2] for c in cells} or \
+                hunt_id == "" and not any(not c[3] and c[2] not in teams for c in cells):
+            hunt_id = None
+        if hunt_id is not None or out[0] >= out[1]:
+            idle(b, HUNT5_LOOK)
+            continue
+        e = energy(b)
+        if not e or e[0] < HUNT5_COST:
+            if not refill_energy(b, HUNT5_COST, price_max):
+                note = "体力用完"
+                break
+            continue
+        before = {c[2] for c in cells}
+        went = hunt5_one(b, kind)
+        if went is True:
+            time.sleep(1.0)
+            new = [c[2] for c in march_cells(b) if c[2] not in before and not c[3]]
+            hunt_id = new[0] if len(new) == 1 else ""      # two new (a join started meanwhile): not told apart
+            sent, fails = sent + 1, 0
+            log(f"hunt5: {kind} attack 5 sent ({sent})")
+            idle(b, HUNT5_LOOK)         # the march shows in the list a moment later
+            continue
+        if went == "away":
+            idle(b, HUNT5_LOOK)
+            continue
+        if went == "weak":
+            note = "打不过或没有坦克"
+            break
+        fails += 1
+        if fails >= HUNT5_FAILS:
+            note = "连续出征失败"
+            break
+        idle(b, HUNT5_LOOK)
+    log(f"hunt5: stopped, {note}, {sent} sent")
+    close_popups(b)
+    return f"{note}，出征{sent}次"
 
 
 TRUCK_EVERY = 1800
@@ -2883,11 +3115,24 @@ PART_PICK_JS = """(() => {
     && c.getChildByName('recommendTip').activeInHierarchy);
   return k ? k.name : null;
 })()"""
+SAME_KIND_JS = """(() => {
+  // 部件列表's stock: the best part of the kind on the slot, above its level (the game's getSameGroupMaxLevelItem,
+  // red-dotted in the list); null when none
+  const p = cc.director.getScene().getComponentInChildren('ArmyEquipListPopupNew');
+  const r = p && p.node.activeInHierarchy && p.getSameGroupMaxLevelItem();
+  return r ? String(r.ItemId) : null;
+})()"""
+
+
+ARMY_TYPES = {"陆军": 101, "海军": 201, "空军": 301}     # _armyEquips' _armyType of each 军火库 tab
+EQUIPPED_JS = """((t, pos) => { const e = __require('DataCenter').DATA.UserData._armyEquips.find(x => x._armyType === t && x._pos === pos);
+  return e ? e._itemId : null; })"""
 
 
 def swap_parts(b, troop):
     """In the open troop type, each slot with a red dot: its 部件列表's 推荐 part, then 更换; with none, 升级, which
-    folds same-level parts from stock into the one on. Both free, no confirm box. A full set shows 一键卸下 where
+    folds same-level parts from stock into the one on. A 推荐 of another kind than the part on is passed over for the
+    best part of the slot's kind in stock, else 升级. Both free, no confirm box. A full set shows 一键卸下 where
     一键安装 was, so a better part never goes on without this. A slot is retried while a press keeps working."""
     done, tried = [], set()
     for _ in range(10):
@@ -2902,6 +3147,15 @@ def swap_parts(b, troop):
             continue
         pick = b.p.call("Runtime.evaluate", expression=PART_PICK_JS, returnByValue=True)["result"].get("value")
         part = pick and next((i for i in buttons(b, "win") if i["path"].endswith(f"content/{pick}/unlockNode")), None)
+        # the game's 推荐 goes by level only: a slot keeps the kind of part on it (the player picked 武器强化 for
+        # attack over a higher 机动强化), Posnode k holding _armyEquips' _pos k + 1
+        on = b.p.call("Runtime.evaluate", expression=f"{EQUIPPED_JS}({ARMY_TYPES.get(troop, 0)}, {int(k) + 1})",
+                      returnByValue=True)["result"].get("value")
+        if pick and on and int(pick) // 100 != int(on) // 100:
+            same = b.p.call("Runtime.evaluate", expression=SAME_KIND_JS, returnByValue=True)["result"].get("value")
+            part = same and next((i for i in buttons(b, "win") if i["path"].endswith(f"content/{same}/unlockNode")), None)
+            log(f"strengthen: {troop}{k} 推荐 {pick} is another kind than {on}, kept the kind: {same if part else '升级'}")
+            pick = part and same            # none on screen: 升级 below
         if pick and not part:       # 升级 is only for a slot with no 推荐 part in stock
             log(f"strengthen: {troop}{k} 推荐 part {pick} not on screen, skipped")
             tried.add(k)
@@ -3321,7 +3575,7 @@ def store_merge(b, groups=None):
         if not getattr(b, "in_job", False) and time.time() - _store_last.get(group, 0) < STORE_EVERY:
             continue                    # merged a moment ago this round; a page job always runs
         _store_last[group] = time.time()
-        store_room.pop(group, None)
+        rooms = []          # store_room keeps the last reading when this one fails (smart_kinds goes by it)
         for sid in [j["id"] for j in tools.all_buildings(b) if j["group"] == group]:
             unit = lambda: next((j for j in tools.all_buildings(b) if j["id"] == sid), None)
             if not pan_to(b, unit):
@@ -3350,9 +3604,11 @@ def store_merge(b, groups=None):
             store_prune(b, name, group)
             room = re.search(r"储存空间[:：]\s*(\d+)\s*/\s*(\d+)", tips(b))
             if room:
-                store_room.setdefault(group, []).append((int(room[1]), int(room[2])))
+                rooms.append((int(room[1]), int(room[2])))
             log(f"store: {name} merged {merges} rounds, room {room[0] if room else '?'}")
             close_popups(b)
+        if rooms:
+            store_room[group] = rooms
 
 
 STORE_JS = """(() => {

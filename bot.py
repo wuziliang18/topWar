@@ -50,10 +50,10 @@ STUCK_RELOAD = 2        # rounds in a row that cannot get back to base before th
 GAME_LOAD_SECONDS = 120
 
 # names of "act:kind" jobs, shown in the page (BUTTON_JS) and in the notification when a job ends
-JOB_ACT_NAMES = {"merge": "合并", "build": "造8合1", "build4": "造4合1", "merge2": "合并两次", "train": "全部生产", "one": "造兵",
-                 "clean": "合并整理", "expand": "扩建", "fill": "补齐",
-                 "latest": "最新关", "prev": "上一关"}
-JOB_KIND_NAMES = {"all": "全部兵种", "island": "全岛", "rts": "精英挑战"}
+JOB_ACT_NAMES = {"merge": "合并", "build": "造8合1", "build4": "造4合1", "merge2": "合并两次", "train": "全部生产", "one": "造兵", "fill": "补齐",
+                 "clean": "合并整理", "expand": "扩建",
+                 "latest": "最新关", "prev": "上一关", "hunt5": "连续打野"}
+JOB_KIND_NAMES = {"all": "全部兵种", "island": "全岛", "rts": "精英挑战", "黑暗陆军": "陆军", "黑暗海军": "海军", "黑暗空军": "空军"}
 
 
 def job_label(job):
@@ -67,7 +67,8 @@ CFG_SWITCHES = [("train", "自动造兵", True), ("rts", "自动刷精英挑战�
 # 设置 panel rows: (key, text, default, min, max); tools.setting reads the values the page stores under these keys
 CFG_ROWS = [("金矿", "金矿最少", 10, 1, 99), ("兵工厂", "兵工厂最高级最少", 4, 1, 16), ("造船厂", "造船厂最高级最少", 4, 1, 16),
             ("飞机厂", "飞机厂最高级最少", 4, 1, 16),
-            ("hunt_up", "打怪比我高几级", 5, 0, 10), ("hunt_keep", "打怪保留体力", 0, 0, 100)]
+            ("hunt_up", "打怪比我高几级", 5, 0, 10), ("hunt_keep", "打怪保留体力", 0, 0, 100),
+            ("hunt5_buy_max", "连续打野买体力最高价(钻)", 200, 0, 1000)]
 # Pause button shown in the page header of the bot Chrome. It only flips localStorage.twbot_pause;
 # the bot reads that flag before every click. __twbotBeat is the bot's heartbeat for the label.
 BUTTON_JS = r"""
@@ -113,14 +114,14 @@ BUTTON_JS = r"""
   wrap.style.cssText = 'position:relative';
   wrap.appendChild(menuBtn); wrap.appendChild(menu); jobs.appendChild(wrap);
   const NAMES = __JOB_ACT_NAMES__, KIND_NAMES = __JOB_KIND_NAMES__;
-  for (const [kind, acts] of [['金矿', 'mb'], ['兵工厂', 'mbo'], ['造船厂', 'mbo'], ['飞机厂', 'mbo'], ['战车', 'm'], ['船', 'm'], ['飞机', 'm'], ['all', 'mct'], ['island', 'e'], ['rts', 'lp']]) {
+  for (const [kind, acts] of [['金矿', 'mb'], ['兵工厂', 'mbof'], ['造船厂', 'mbof'], ['飞机厂', 'mbof'], ['战车', 'm'], ['船', 'm'], ['飞机', 'm'], ['all', 'mct'], ['island', 'e'], ['rts', 'lp'], ['黑暗陆军', 'h'], ['黑暗海军', 'h'], ['黑暗空军', 'h']]) {
     const row = document.createElement('div');
     row.style.cssText = 'display:flex;gap:6px;align-items:center';
     const name = document.createElement('span');
     name.textContent = KIND_NAMES[kind] || kind;
     name.style.cssText = 'font:bold 13px sans-serif;color:#333;width:48px';
     row.appendChild(name);
-    for (const act of ['merge', 'build', 'one', 'clean', 'train', 'expand', 'latest', 'prev']) {
+    for (const act of ['merge', 'build', 'one', 'fill', 'clean', 'train', 'expand', 'latest', 'prev', 'hunt5']) {
       if (!acts.includes(act[0])) continue;
       const j = document.createElement('button');
       j.textContent = NAMES[act];
@@ -187,6 +188,12 @@ BUTTON_JS = r"""
   stop.style.cssText = 'display:none;padding:6px 12px;border:0;border-radius:14px;font:bold 13px sans-serif;' +
     'color:#fff;cursor:pointer;background:#d33';
   stop.onclick = () => { localStorage.twbot_job_stop = '1'; stop.textContent = '停止中…'; };
+  // 暂停 holds the running job at its next tap; 继续 lets it go on from there
+  const hold = document.createElement('button');
+  hold.style.cssText = 'display:none;padding:6px 12px;border:0;border-radius:14px;font:bold 13px sans-serif;' +
+    'color:#fff;cursor:pointer;background:#d9822b';
+  hold.onclick = () => { localStorage.twbot_job_pause = localStorage.twbot_job_pause === '1' ? '0' : '1'; paintJob(); };
+  jobs.appendChild(hold);
   jobs.appendChild(stop);
   // 全流程: when the next round starts (window.__twbotNext from the bot), and a button that runs every step now,
   // their own timers (hourly 扩建, half-hourly 采集 ...) reset
@@ -215,6 +222,8 @@ BUTTON_JS = r"""
     const now = window.__twbotJobNow, queued = localStorage.twbot_job, done = window.__twbotJobDone;
     stop.style.display = now ? '' : 'none';
     if (!now) stop.textContent = '停止';
+    hold.style.display = now ? '' : 'none';
+    hold.textContent = localStorage.twbot_job_pause === '1' ? '已暂停 · 继续' : '暂停';
     status.style.color = '#333';
     if (now) status.textContent = '执行中：' + label(now);
     else if (queued) status.textContent = '排队：' + label(queued);
@@ -237,7 +246,7 @@ BUTTON_JS = BUTTON_JS.replace("__BUTTON_VER__", BUTTON_VER)
 
 
 class Bot:
-    spent = 0       # diamonds the running step spent as the player allowed (寻宝行会), see watch_diamonds
+    spent = 0       # diamonds the running step spent as the player allowed (寻宝行会, 连续打野's 体力), see watch_diamonds
 
     def __init__(self):
         self.p = Page()
@@ -266,10 +275,11 @@ class Bot:
         r = self.p.call("Runtime.evaluate", returnByValue=True, expression=(
             "(window.__twbotBtnVer === %s || eval(%s), window.__twbotBeat = Date.now(), window.__twbotFilePause = %s,"
             " [localStorage.twbot_pause === '1', localStorage.twbot_resume || '', localStorage.twbot_job || '',"
-            "  localStorage.twbot_job_stop === '1', innerWidth, localStorage.twbot_cfg || '', localStorage.twbot_full === '1'])"
+            "  localStorage.twbot_job_stop === '1', innerWidth, localStorage.twbot_cfg || '', localStorage.twbot_full === '1',"
+            "  localStorage.twbot_job_pause === '1'])"
             % (json.dumps(BUTTON_VER), json.dumps(BUTTON_JS), "true" if os.path.exists(PAUSE) else "false")))
-        paused, resume, self.job, self.job_stop, width, cfg, self.full_now = \
-            r.get("result", {}).get("value") or [False, "", "", False, PAGE_W, "", False]
+        paused, resume, self.job, self.job_stop, width, cfg, self.full_now, self.job_pause = \
+            r.get("result", {}).get("value") or [False, "", "", False, PAGE_W, "", False, False]
         try:
             self.cfg = json.loads(cfg) if cfg else {}
         except ValueError:
@@ -296,18 +306,46 @@ class Bot:
         if getattr(self, "in_job", False):
             if self.job_stop:               # the red 停止 button next to the job buttons
                 raise Paused()
-            return                          # a job runs whether the cycle is paused or not
+            if self.job_pause:              # the job's own 暂停: a job runs whether the cycle is paused or not
+                self.hold("job")
+            return
         if self.job:
             raise JobRequested()
-        if paused or os.path.exists(PAUSE):
+        if os.path.exists(PAUSE):           # ./tw pause or a diamond drop: the round stops
             raise Paused()
+        if paused:                          # the page's pause button: the step waits where it is
+            self.hold("step")
+
+    def hold(self, what):
+        """Wait at this tap while the page holds it (a job's 暂停, or the pause button for a round's step), then go on
+        from here; a step's deadline moves by the time held. 停止 (job) or a job request, ./tw pause (step) end it."""
+        log(f"{what} held from the page")
+        t0 = time.time()
+        while True:
+            time.sleep(2)
+            paused = self.browser_paused()
+            if what == "job":
+                if self.job_stop:
+                    raise Paused()
+                if not self.job_pause:
+                    break
+            else:
+                if self.job:
+                    raise JobRequested()
+                if os.path.exists(PAUSE):
+                    raise Paused()
+                if not paused:
+                    break
+        if self.deadline:
+            self.deadline += time.time() - t0
+        log(f"{what} resumed after {round(time.time() - t0)}s")
 
     def run_job(self):
         """A job from the page buttons. It runs even while the cycle is paused and leaves the pause state as it was."""
         import tools
         job = self.job
         js = lambda e: self.p.call("Runtime.evaluate", expression=e, returnByValue=True)
-        js("localStorage.removeItem('twbot_job'); localStorage.removeItem('twbot_job_stop');"
+        js("localStorage.removeItem('twbot_job'); localStorage.removeItem('twbot_job_stop'); localStorage.removeItem('twbot_job_pause');"
            " window.__twbotJobNow = %s" % json.dumps(job))
         self.in_job, self.job = True, ""
         self.deadline = None
@@ -325,7 +363,7 @@ class Bot:
             if isinstance(note, str):
                 result += f"，{note}"
             msg = f"{result}：{job_label(job)}"
-            js("window.__twbotJobNow = ''; localStorage.removeItem('twbot_job_stop');"
+            js("window.__twbotJobNow = ''; localStorage.removeItem('twbot_job_stop'); localStorage.removeItem('twbot_job_pause');"
                " window.__twbotJobDone = {t: Date.now(), ok: %s, result: %s, job: %s}"
                % ("true" if result.startswith("完成") else "false", json.dumps(result), json.dumps(job)))
             notify(msg, "Top War 建筑工具")
@@ -348,7 +386,7 @@ class Bot:
         return int(v) if v and v.isdigit() else None
 
     def watch_diamonds(self, name, before):
-        """Diamonds are spent only where the player allowed it (寻宝行会, counted in self.spent): a step that lowered
+        """Diamonds are spent only where the player allowed it (寻宝行会, 连续打野's 体力, counted in self.spent): a step that lowered
         them by more pauses the bot for a person to look."""
         after = self.diamonds()
         spent, self.spent = self.spent, 0
