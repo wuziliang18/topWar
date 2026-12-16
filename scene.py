@@ -330,19 +330,32 @@ GOLD_JS = """(() => {
 })()"""
 
 
-CHAT_REWARD_JS = """(() => {
-  // a live 联盟聊天 reward (a member's 空投资源箱 x10, ChatRewardList entries until their End): the chat shows it
-  // pinned at the top (AllianceRewardNode) until claimed, then the server drops it from the list
-  let D = null;
-  for (const n of ['GameData', 'DataCenter', 'DATA']) { try { const x = __require(n); if (x.DATA) { D = x.DATA; break; } } catch (e) {} }
-  const l = D && D.UserData.Alliance && D.UserData.Alliance.ChatRewardList;
-  return !!(l && l.some(r => r.End > D.ServerTime));
+CHAT_CLAIM_JS = """(() => {
+  // the claim buttons pinned at the top of the open chat (NAllianceChatTopNode, one shown at a time): 圣杯 reward,
+  // 联盟聊天 reward (a member's purchase), 国王礼物. Found by their click handler: [x, y, handler] on screen
+  const want = ['onReceiveClick', 'onReceiveGiftClick'], out = [];
+  const r = cc.game.canvas.getBoundingClientRect(), d = cc.view.getDesignResolutionSize();
+  const walk = n => {
+    if (!n.activeInHierarchy) return;
+    const btn = n.getComponent(cc.Button);
+    const h = btn && btn.interactable && (btn.clickEvents || []).map(e => e.handler).find(x => want.includes(x));
+    if (h && /ChatRewardNode|KingGiftNode/.test(btn.clickEvents.find(e => e.handler === h).component)) {
+      const cam = cc.Camera.findCamera(n), box = n.getBoundingBoxToWorld(), cw = cam.node.convertToWorldSpaceAR(cc.v2(0, 0));
+      const k = cam.zoomRatio * r.height / d.height;
+      out.push([Math.round(r.left + r.width / 2 + (box.x + box.width / 2 - cw.x) * k),
+                Math.round(r.top + r.height / 2 - (box.y + box.height / 2 - cw.y) * k), btn.clickEvents[0].component + '.' + h]);
+    }
+    n.children.forEach(walk);
+  };
+  walk(cc.director.getScene());
+  return out;
 })()"""
 CHAT_POS_JS = """(() => {
-  // the chat bar at the bottom of the HUD: a plain node, a tap on its middle opens the chat
+  // the chat bar at the bottom of the HUD: a plain node, a tap on it opens the chat; tapped near its top edge, since
+  // a tap on a message line opens what it links to (a rally)
   const n = cc.find('UICanvas/MainUIWrapper/NMainUIVB/Bottom/chat/ChatNode');
   if (!n || !n.activeInHierarchy) return null;
-  const box = n.getBoundingBoxToWorld(), w = cc.v2(box.x + box.width / 2, box.y + box.height / 2);
+  const box = n.getBoundingBoxToWorld(), w = cc.v2(box.x + box.width / 2, box.y + box.height * 0.88);
   const cam = cc.Camera.findCamera(n), cw = cam.node.convertToWorldSpaceAR(cc.v2(0, 0));
   const r = cc.game.canvas.getBoundingClientRect(), d = cc.view.getDesignResolutionSize(), k = cam.zoomRatio * r.height / d.height;
   return [Math.round(r.left + r.width / 2 + (w.x - cw.x) * k), Math.round(r.top + r.height / 2 - (w.y - cw.y) * k)];
@@ -350,27 +363,35 @@ CHAT_POS_JS = """(() => {
 
 
 def chat_reward(b):
-    """Claim the 联盟聊天 reward a member's purchase drops (空投资源箱): open the chat and tap the pinned
-    AllianceRewardNode, on the tab it opens on or else on 世界 or 联盟. Only when CHAT_REWARD_JS sees one live."""
-    if not b.p.call("Runtime.evaluate", expression=CHAT_REWARD_JS, returnByValue=True)["result"].get("value"):
-        return
+    """Every round: open the chat and claim what is pinned at its top (CHAT_CLAIM_JS: 圣杯 reward, 联盟聊天 reward,
+    国王礼物; the player claims them by hand each morning otherwise), on the tab it opens on, then 世界 and 联盟. The
+    top shows one at a time: after a claim the next one shows."""
     close_popups(b)
     at = b.p.call("Runtime.evaluate", expression=CHAT_POS_JS, returnByValue=True)["result"].get("value")
     if not at:
         return log("chat reward: chat bar not on screen")
     b.click(at[0], at[1], wait=2.0)
-    got = False
+    got = []
     for tab in (None, "world", "alliance"):
         if tab:
             t = find(b, "win", name=tab)
             if not t:
                 continue
             b.click(t["x"], t["y"], wait=1.5)
-        btn = next((i for i in buttons(b, "win") if i["path"].endswith("AllianceRewardNode/btn")), None)
-        if btn:
-            got = "rewardOutPanel" in press(b, btn, wait=2.0)
-            break
-    log(f"chat reward: claimed {got}")
+        for _ in range(6):
+            pins = b.p.call("Runtime.evaluate", expression=CHAT_CLAIM_JS, returnByValue=True)["result"].get("value") or []
+            if not pins:
+                break
+            x, y, what = pins[0]
+            # a pin that cannot be claimed now (the boxes taken by others, claimed already) stays on: no reward panel
+            if "rewardOutPanel" not in press(b, {"x": x, "y": y}, wait=2.0):
+                break
+            got.append(what)
+            close_popups_until(b, "NNewChatMainPrefabV5")     # the reward panel, back to the chat
+            if "NNewChatMainPrefabV5" not in wins(b):
+                break
+    if got:
+        log(f"chat reward: claimed {got}")
     close_popups(b)
 
 
@@ -789,12 +810,6 @@ RALLY_REWARD_TYPES = (("战锤", "checkNode/New Layout/ShareToggle"), ("难民�
 _auto_join_until = 0.0      # when 自动加入 runs out, read off its 剩余时间: auto_rally reads the panel again by then
 
 
-def rally_done():
-    """True when every RALLY_REWARD_TYPES' 队员奖励次数 read as used up today: till then the last march queue is left
-    to 自动加入 (the player), so the 金矿 team stays home."""
-    return all(k in _rally_used_up for k, _ in RALLY_REWARD_TYPES)
-
-
 def auto_rally(b):
     """集结 → 自动加入, the game's own auto-join (free, 8 h a time; 战锤 and 难民营 give 队员奖励 and
     对决 points): kept on beside hunting, a join takes one soldier and a free queue. The ticked types are kept as the
@@ -1022,7 +1037,6 @@ def march_refused(b):
 # heroes for a march, slot by slot; a name not in the picker (out on a march or a dig) is skipped. 琪琪: 体力 -2 and
 # attack +40% on 黑暗军团. 夜莺, 石太郎: 采集速度. MINE_KEEP are kept off 次元矿洞 digs so they are home for these.
 GATHER_HEROES = ("夜莺", "石太郎")
-GOLD_HEROES = ("西蒙", "韦德")       # the 金矿 team, both 金币采集速度: not locked, any other march may take them (the player)
 FOOD_HEROES = ("凯特库里", "鲍勃")   # in no lineup: the 粮食 team; 凯特库里: 采集速度 (争分夺秒)
 HUNT_HEROES = ("琪琪",)
 MINE_KEEP = GATHER_HEROES + FOOD_HEROES + HUNT_HEROES
@@ -1208,15 +1222,14 @@ _radar_waiting = False      # a radar 攻击 task found every queue out: gather 
 _radar_store = None         # (雷达储存任务数, its cap) at the last radar read
 RADAR_STORE_FULL = 3        # 储存任务数 this close to its cap counts as full: 主力 comes home for the radar
 # a card of the 资源田 tab, not a button in the scene: 金矿 (667, 534), 油田 (804, 534), 农田 (941, 534)
-GOLD_FIELD = (667, 534, "金矿")
-# the gathering teams, in order: (name, 资源田 card x, y, kind, heroes). 大郎 always; the 粮食 team (to a 金矿) and
-# the 金矿 team only with 3 march queues or more. 大郎 and the 粮食 team (CAPPED_TEAMS) leave one queue free for
-# 主力's hunts. A team's heroes not home: it does not go (no one else in their place). The 粮食 and 金矿 teams take
-# the weakest troops home (weak_lineup), so 主力's stay for hunting.
-# The 金矿 team takes a queue only when it is idle (spare): recall_reason is None and rally_done; recall_main calls it back like
-# 主力's. It is not counted in the gathering cap
-GATHER_TEAMS = (("dalang", *GOLD_FIELD, GATHER_HEROES), ("food", *GOLD_FIELD, FOOD_HEROES),
-                ("gold", *GOLD_FIELD, GOLD_HEROES))
+OIL_FIELD = (804, 534, "石油")
+FOOD_FIELD = (941, 534, "粮食")
+# the gathering teams, in order: (name, 资源田 card x, y, kind, heroes). 大郎 always; the 粮食 team only with 3 march
+# queues or more. Together they leave one queue free for 主力's hunts (CAPPED_TEAMS). A team's heroes not home: it
+# does not go (no one else in their place). The 粮食 team takes the weakest troops home (weak_lineup), so 主力's stay
+# for hunting. A 金矿 field pays about what the base's 金矿 make in a few minutes an hour (the player), so no team
+# gathers gold
+GATHER_TEAMS = (("dalang", *OIL_FIELD, GATHER_HEROES), ("food", *FOOD_FIELD, FOOD_HEROES))
 CAPPED_TEAMS = ("dalang", "food")
 GATHER_RETRY = 600          # a team's heroes not home or no field found: it tries again after this long
 _gather_until = {}          # team name: when it tries again
@@ -1291,7 +1304,7 @@ def recall_reason(b):
 
 
 def recall_main(b):
-    """Gathering marches other than CAPPED_TEAMS' (team_ids: the 金矿 team's, the player's own) come home for
+    """Gathering marches other than CAPPED_TEAMS' (team_ids: the player's own) come home for
     recall_reason. Their gathered load comes home with them. Field popup → 撤回 (free)."""
     global _march_full_until
     why = recall_reason(b)
@@ -1309,7 +1322,7 @@ def recall_main(b):
         if back and "采集量" in tips(b):
             press(b, back, wait=1.5)
             _march_full_until = 0.0
-            log(f"gather: recalled {'the 金矿 team' if mid == ids.get('gold') else '主力'} ({why})")
+            log(f"gather: recalled 主力 ({why})")
         close_popups(b)
         to_world(b)
     close_popups(b)
@@ -1356,7 +1369,7 @@ def library_open(b):
 def gather_library(b, names, lib):
     """The team in names to the 资料库 lib (library_open): on the world map the camera is dragged until its tile is
     on screen (LIBRARY_SPOT_JS), the tile tapped → 采集 → + (btnAdd) → march_team. True when it went, False when the
-    team did not go from it, None when it was not reached: gather sends the team to a 金矿 then."""
+    team did not go from it, None when it was not reached: gather sends the team to a 粮食 field then."""
     import tools
     x, y, _, name = lib
     close_popups(b)
@@ -1454,13 +1467,12 @@ def castle_cos(b):
 
 
 def gather(b):
-    """采集 on the world map by the GATHER_TEAMS: 大郎 (GATHER_HEROES) to a 金矿 (short of gold: the player), and with 3 march queues or more
-    a 粮食 team (FOOD_HEROES) to a 金矿 too, or to an alliance 资料库 while one is open (library_open), and the
-    金矿 team (GOLD_HEROES) to a 金矿 while recall_reason is None and rally_done.
+    """采集 on the world map by the GATHER_TEAMS: 大郎 (GATHER_HEROES) to a 石油 field, and with 3 march queues or more
+    a 粮食 team (FOOD_HEROES) to a 粮食 field, or to an alliance 资料库 while one is open (library_open).
     大郎's and the 粮食 team's marches (CAPPED_TEAMS) take at most all queues but one: that one stays for 主力's hunts.
     A team whose march is not out goes again as soon as a queue is free: the troops that came home are merged first
     (merge_home_troops), then gather_one or gather_library. Runs before hunt every round,
-    so hunting never takes their queues. Any other gathering march (the 金矿 team's, the player's own) recall_main
+    so hunting never takes their queues. Any other gathering march (the player's own) recall_main
     calls back. 设置's 自动采集 turns this off."""
     recall_main(b)
     if not b.on("gather"):
@@ -1486,14 +1498,8 @@ def gather(b):
             continue
         if name in CAPPED_TEAMS and gathering >= out[1] - 1:
             continue
-        if name == "gold" and (recall_reason(b) or not rally_done()):
-            continue
         merge_home_troops(b)
         before = {c[2] for c in march_cells(b)}
-        if name == "gold":      # a team that came home may have taken the last queue
-            out = march_out(b)
-            if out is None or out[0] >= out[1]:
-                continue
         lib = name == "food" and library_open(b)
         went = gather_library(b, heroes, lib) if lib else None
         if went is None:        # no 资料库 open, or not reached: the field

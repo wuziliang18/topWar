@@ -180,6 +180,17 @@ BUTTON_JS = r"""
   const setWrap = document.createElement('div');
   setWrap.style.cssText = 'position:relative';
   setWrap.appendChild(setBtn); setWrap.appendChild(panel); jobs.appendChild(setWrap);
+  // the gold the 金矿 make a minute, the game's own figure (UserData.getPerSecondCoin), in the HUD's units
+  const coin = document.createElement('span');
+  coin.style.cssText = 'font:bold 13px sans-serif;color:#b8860b;margin-left:6px';
+  const paintCoin = () => {
+    try {
+      const U = __require('DataCenter').DATA.UserData, G = __require('GameTools');
+      coin.textContent = '金币 +' + (G.default || G).GetLargeNumberShow(U.getPerSecondCoin() * 60) + '/分钟';
+    } catch (e) { coin.textContent = ''; }
+  };
+  paintCoin(); setInterval(paintCoin, 10000);
+  jobs.appendChild(coin);
   jobs.appendChild(status);
   // a red 停止 button while a job runs; a green banner for a few seconds when one ends (no alert(): it would
   // block the page and the bot with it)
