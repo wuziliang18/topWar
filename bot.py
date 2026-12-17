@@ -45,6 +45,9 @@ DIAMOND_JS = """(() => { const n = cc.find('UICanvas/MainUIWrapper');
     && l.node.activeInHierarchy);
   return l ? l.string.replace(/,/g, '') : null; })()"""
 CYCLE_REST = 600        # seconds between two rounds; the page's 立即执行全流程 starts one at once
+REST_GATHER_EVERY = 30      # seconds between looks for a gather team home, between rounds
+MY_MARCHES_JS = """(() => { try { return Object.keys(__require('NWorldMapMarchModel').default.instance.myMarch || {}); }
+  catch (e) { return null; } })()"""
 STEP_SECONDS = 180      # one step may not run longer than this
 STUCK_RELOAD = 2        # rounds in a row that cannot get back to base before the game page is reloaded
 GAME_LOAD_SECONDS = 120
@@ -296,6 +299,7 @@ class Bot:
         self.job, self.job_stop = "", False   # job requested from the page buttons, see run_job
         self.install_button()
         self.deadline = None
+        self.step_times = []                  # run_step appends; a Bot made between rounds runs one before any cycle
 
     def fix_viewport(self):
         # every coordinate in this bot is for a 1600x829 page: hold the page at that size whatever the window is
@@ -342,6 +346,30 @@ class Bot:
         s = scene.read(self)
         if scene.on_home_island(s) and scene.join_rally(self, [i for i in s["buttons"] if i["on"]]):
             scene.close_popups(self)
+
+    def rest_gather(self):
+        """Between rounds, every REST_GATHER_EVERY: a gather team (大郎, 粮食队) whose march is no longer out is sent
+        again at once (gather), not at the next round (the player: a team home waits for nothing). Marches and queues
+        read from the game's data, so the home island stays as it is while gather would send no team (自动采集 off, a
+        radar task waiting, no queue free, the queue cap, FOOD_QUEUES)."""
+        import scene
+        if time.time() - getattr(self, "_rest_gather_last", 0) < REST_GATHER_EVERY:
+            return
+        self._rest_gather_last = time.time()
+        if not self.on("gather") or scene._radar_waiting:
+            return
+        out = self.p.call("Runtime.evaluate", expression=MY_MARCHES_JS, returnByValue=True)["result"].get("value")
+        q = self.p.call("Runtime.evaluate", expression=scene.MARCH_DATA_JS, returnByValue=True)["result"].get("value")
+        if out is None or not q or q[0] >= q[1]:
+            return
+        ids = scene.team_ids()
+        if sum(ids.get(t) in out for t in scene.CAPPED_TEAMS) >= q[1] - 1:    # one queue stays for 主力, as in gather
+            return
+        if not any(ids.get(t) not in out and time.time() >= scene._gather_until.get(t, 0)
+                   and (t == "dalang" or q[1] >= scene.FOOD_QUEUES) for t in scene.CAPPED_TEAMS):
+            return
+        self.run_step("rest gather", lambda: scene.gather(self))
+        scene.close_popups(self)
 
     def check(self):
         paused = self.browser_paused()
@@ -480,7 +508,7 @@ class Bot:
         self.run_step("expand", self.expand, seconds=tools.EXPAND_BUDGET + STEP_SECONDS)
         for name, fn in (("collect", scene.collect), ("tasks", scene.claim_tasks), ("bounty", scene.bounty), ("rally", scene.auto_rally), ("radar", scene.radar), ("gather", scene.gather), ("castle cos", scene.castle_cos), ("hunt", scene.hunt), ("truck", scene.truck), ("treasure", scene.treasure_shop), ("mine", scene.mine_cave), ("adventure", scene.adventure), ("rts", scene.rts_farm),
                          ("red dots", scene.red_dot_sweep), ("hero recruit", scene.hero_recruit), ("hero upstar", scene.hero_upstar), ("talent", scene.talent), ("counter", scene.counter_study),
-                         ("alliance", scene.alliance), ("chat reward", scene.chat_reward), ("ruin item", scene.ruin_item), ("donate", scene.alliance_donate), ("build donate", scene.alliance_build_donate), ("mail", scene.mail),
+                         ("alliance", scene.alliance), ("chat reward", scene.chat_reward), ("ruin item", scene.ruin_item), ("donate", scene.alliance_donate), ("build donate", scene.alliance_build_donate), ("mecha donate", scene.mecha_free_donate), ("mail", scene.mail),
                          ("parts", scene.make_parts), ("element", scene.element_up),
                          ("bag", scene.use_bag_items),      # after alliance gifts and mail and the parts made, which fill the bag
                          ("strengthen", scene.strengthen),  # after the bag merged parts
@@ -586,7 +614,11 @@ if __name__ == "__main__":
                     break
                 if not paused:
                     bot.rest_rally()
+                    bot.rest_gather()
             except Paused:
                 pass
-            except Exception:
+            except JobRequested:
+                break
+            except Exception as e:
+                log(f"rest error: {e!r}")
                 bot = None

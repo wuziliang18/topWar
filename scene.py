@@ -918,6 +918,40 @@ def _donate_gold(b, path):
     return n
 
 
+MECHA_DONATE_EVERY = 3 * 3600     # the free 捐献 comes back each day: looked for a few times a day
+_mecha_donate_last = 0.0
+
+
+def mecha_free_donate(b):
+    """联盟 → 联盟活动 → 联盟机甲 → 捐献: the day's free 捐献 (AllianceBossV3DonatePanel's freeBtn, shown only while
+    it is unused). Donations paid in 机甲碎片 are the player's (the player)."""
+    global _mecha_donate_last
+    if time.time() - _mecha_donate_last < MECHA_DONATE_EVERY:
+        return
+    _mecha_donate_last = time.time()
+    close_popups(b)
+    a = find(b, "hud", name="btnAlliance")
+    if not a or "AllianceMainPanelNew" not in press(b, a, wait=1.5):
+        return close_popups(b)
+    act = next((i for i in buttons(b, "win") if i["text"] == "联盟活动"), None)
+    boss = act and "AllianceActivityPanel" in press(b, act, wait=1.5) and \
+        next((i for i in buttons(b, "win") if i["text"].startswith("联盟机甲")), None)
+    d = boss and "AllianceBossV3Panel" in press(b, boss, wait=2.0) and find(b, "win", name="btnDonate")
+    if d:
+        press(b, d, wait=2.0)
+    panel = [i for i in buttons(b, "win") if "AllianceBossV3DonatePanel" in i["path"]]     # inside UIFrameDialog2
+    if not panel:
+        log("mecha donate: donate panel did not open")
+        return close_popups(b)
+    free = next((i for i in panel if (i["name"] == "freeBtn" or "免费" in i["text"]) and safe(i)), None)
+    if free:
+        press(b, free, wait=1.5)
+        log("mecha donate: free 捐献 done")
+    else:
+        log("mecha donate: free 捐献 used today")
+    close_popups(b)
+
+
 def alliance_build_donate(b):
     """Gold 捐献 to the alliance's 联盟堡垒 (联盟领地) and 遗迹 (联盟科技 → 遗迹): alliance points and 联盟币, paid in
     gold the base has plenty of. Each panel is opened once; each row's dialog closes back to it."""
@@ -1025,6 +1059,9 @@ def ruin_item(b):
             btn = next((i for i in buttons(b, "win") if i["path"].endswith(path)), None)
         if btn and btn["on"]:
             press(b, btn, wait=1.5)
+            ok = find(b, "win", path="ConfirmPanel/New Layout/button_yes")     # 领取 asks to confirm the pick
+            if ok:
+                press(b, ok, wait=1.5)
             v2 = dialog()
             got = f"claimed {RUIN_ITEM_PICK}" if not v2 or v2["taken"] else f"tapped {RUIN_ITEM_PICK}, not taken"
             if m and (not v2 or v2["taken"]):
@@ -1311,6 +1348,7 @@ FOOD_FIELD = (941, 534, "粮食")
 # gathers gold
 GATHER_TEAMS = (("dalang", *OIL_FIELD, GATHER_HEROES), ("food", *FOOD_FIELD, FOOD_HEROES))
 CAPPED_TEAMS = ("dalang", "food")
+FOOD_QUEUES = 3             # the 粮食 team goes only with this many march queues or more
 GATHER_RETRY = 600          # a team's heroes not home or no field found: it tries again after this long
 _gather_until = {}          # team name: when it tries again
 GATHER_FILE = os.path.join(D, "gather.json")    # {team name: marchId of its march}: kept over restarts
@@ -1407,6 +1445,7 @@ def recall_main(b):
     mains = [c for c in march_cells(b) if c[3] and c[2] not in {ids.get(t) for t in CAPPED_TEAMS} and c[4] not in GATHER_LOCK]
     if not ids.get("dalang") and mains:     # 大郎's march not known: any gathering march may be his
         return log("gather: 大郎's march not known, 主力 not recalled")
+    recalled = False
     for x, y, mid, *_ in mains:
         b.click(x, y, wait=1.5)             # the camera centres on the march
         tap_middle(b)
@@ -1415,9 +1454,14 @@ def recall_main(b):
             press(b, back, wait=1.5)
             _march_full_until = 0.0
             log(f"gather: recalled 主力 ({why})")
+            recalled = True
         close_popups(b)
         to_world(b)
     close_popups(b)
+    if recalled:    # the queues it freed go to 自动加入: 战锤 and 难民营 are ticked and it is on, read now (the player)
+        global _rally_last, _rally_read
+        _rally_last = _rally_read = 0.0
+        auto_rally(b)
 
 
 LIBRARY_JS = """(() => {
@@ -1581,7 +1625,7 @@ def gather(b):
         if out is None:
             log("gather: 行军 label not on screen, not sending")
             break
-        if name != "dalang" and out[1] < 3:
+        if name != "dalang" and out[1] < FOOD_QUEUES:
             continue
         cells = march_cells(b)
         ids = team_ids()
@@ -2483,18 +2527,21 @@ TRUCK_SEND_JS = """(() => {
 })()"""
 
 
+TRUCK_TOP = 5       # orange, the best truck grade (escort_truck.grade)
+
+
 def truck_send(b, slot):
     """Send one truck from an empty slot of the open 我的卡车. True when it left."""
     b.click(slot["x"], slot["y"], wait=2.0)
-    # 刷新 only a low-quality truck (_quality <= 2, the game's own 品质较低) and only while free; the free 刷新 are
-    # shared by the day's sends, so this truck takes its share: free left / sends left (this one included), rounded up
+    # 刷新 till orange (_quality 5 of 1-5, the top grade: the player) and only while free; the free 刷新 are shared
+    # by the day's sends, so this truck takes its share: free left / sends left (this one included), rounded up
     st = lambda: b.p.call("Runtime.evaluate", expression=TRUCK_SEND_JS, returnByValue=True)["result"].get("value")
     v = st()
     left = re.search(r"今日运输次数：\s*(\d+)\s*/", tips(b))       # sends left today, this one included
     share = -(-v["free"] // max(1, int(left[1]))) if v and left else 0
     for _ in range(share):
         r = find(b, "win", name="btnRefresh")
-        if not v or v["quality"] > 2 or v["free"] <= 0 or not r or r["text"].strip() != "免费":
+        if not v or v["quality"] >= TRUCK_TOP or v["free"] <= 0 or not r or r["text"].strip() != "免费":
             break
         press(b, r, wait=1.5)
         w = st()
@@ -2857,7 +2904,7 @@ def close_popups_until(b, name):
 
 # bag items opened whenever the bag is: chests, diamond and food packs, recruit tickets. Not items that place something
 # (加油站, 空投支援 put a building or troops on the base), move the city or need a target. 金币砰砰宝箱 only with
-# 设置's 开金币砰砰宝箱 or while 金矿 building is short of gold (bag_wanted): it gives more at a higher commander
+# 设置's 开金币砰砰宝箱 or while building or training is short of gold (bag_wanted): it gives more at a higher commander
 # level. 自选 chests other than 科技道具自选箱 (BAG_PICK) wait for the player: 自选兵种宝箱's choice window hung the step
 BAG_OPEN = re.compile(r"^科技道具自选箱$|^(?!.*自选)(.*(箱|招募券|抽卡券)$|.*抽奖|(钻石|粮食|石油)\d+K?$|雷达任务$)")
 # 科技道具自选箱 asks which of four chests: the unit whose 作战指挥所 tech (单位等级) is lowest, as hq_tech last read
@@ -3009,7 +3056,7 @@ def use_bag_items(b, coins=False):
     """Backpack, 特殊 tab: open the chests (BAG_OPEN) that show the red dot, read from the player's data (IsNew) with
     their names, so the bag opens only for them and no other item is tapped (the player). Once an hour every chest,
     dot or not: a reload clears the dots. The slider goes to the full stack (金币砰砰宝箱: a third), one use per stack.
-    coins: 金币不足 while building 金矿, so 金币砰砰宝箱 too even with 开金币砰砰宝箱 off. The names opened."""
+    coins: 金币不足 while building or training, so 金币砰砰宝箱 too even with 开金币砰砰宝箱 off. The names opened."""
     global _bag_last
     every = coins or time.time() - _bag_last >= BAG_EVERY
     data = bag_data(b)

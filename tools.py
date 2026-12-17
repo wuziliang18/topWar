@@ -125,7 +125,7 @@ SHORTCUT_ROW = {"兵工厂": 1, "造船厂": 2, "飞机厂": 3}     # rows of th
 def quick_train(b, kind, level):
     """批量训练 from the 总览 side panel: one confirm fills every idle queue of a level. Only when the game offers
     exactly this level and asks for nothing paid; with every queue full the same button opens a speed-up (diamonds),
-    so it is pressed only while the row says 空闲. True when confirmed."""
+    so it is pressed only while the row says 空闲. True when confirmed and gold did not run short."""
     if not b.close_popups():
         return False
     tab = scene.find(b, "hud", name="shortcut")
@@ -149,8 +149,11 @@ def quick_train(b, kind, level):
         b.close_popups()
         return False
     b.click(ok["x"], ok["y"], wait=1.0)
+    short = gold_short(b)               # train_all then trains each by hand, where the 金币砰砰宝箱 is opened
     b.close_popups()
-    return True
+    if short:
+        log(f"tools: quick train {kind}: short of gold")
+    return not short
 
 
 MERGE_TECH = {"兵工厂": 311000, "造船厂": 312000, "飞机厂": 313000}     # 作战指挥所's 合成 tech: the merge cap of each
@@ -170,11 +173,26 @@ def merge_cap(b, kind):
     return b.p.call("Runtime.evaluate", expression=f"{MERGE_CAP_JS}({g})", returnByValue=True)["result"].get("value")
 
 
+def gold_short(b):
+    """The game says gold ran out: a 金币不足 toast or the 需要金币以继续 dialog."""
+    msgs = scene.tips(b)
+    return "金币不足" in msgs or "需要金币" in msgs
+
+
+def open_coin_box(b):
+    """Short of gold while building or training: a third of the 金币砰砰宝箱 opened, even with 开金币砰砰宝箱 off
+    (the player). True when it opened."""
+    b.close_popups()
+    got = scene.COIN_BOX in scene.use_bag_items(b, coins=True)
+    log(f"tools: short of gold, 金币砰砰宝箱 {'opened' if got else 'not opened'}")
+    return got
+
+
 def train_all(b):
     """Queue troops in the idle 兵工厂, 造船厂 and 飞机厂 of the kind's best level (a lower one trains units that never find a
     partner): 批量训练 from the 总览 panel, else tap each, then its train button (ProductingNode, paid with gold) 4 times.
     VipArmyNode next to it is the paid 新兵增援权益 offer and is never pressed."""
-    made = 0
+    made, coins_opened = 0, False
     for kind in FACTORY.values():
         merge_kind(b, kind)             # an idle factory merges before it trains: once training it cannot
         fs = buildings(b, kind)
@@ -202,6 +220,12 @@ def train_all(b):
                 continue
             for _ in range(4):
                 b.click(*btn, wait=0.6)
+            if gold_short(b) and not coins_opened:
+                coins_opened = True
+                if open_coin_box(b):
+                    btn = train_button(b, kind, f)
+                    for _ in range(4 if btn else 0):
+                        b.click(*btn, wait=0.6)
             made += 1
             b.close_popups()
     log(f"tools: train: {made} buildings queued")
@@ -238,7 +262,7 @@ def train_button(b, kind, f):
 def train_capped(b):
     """After 智能训练: one unit queued in every idle factory that stands on its kind's merge cap (it can merge no
     further), tanks first. Training is slow; one each is about done when the skill comes back 12 h later (the player)."""
-    queued = Counter()
+    queued, opened = Counter(), False
     for kind in FACTORY.values():
         fs = buildings(b, kind)
         cap = merge_cap(b, kind)
@@ -246,6 +270,10 @@ def train_capped(b):
             btn = train_button(b, kind, f)
             if btn:
                 b.click(*btn, wait=0.8)
+                if gold_short(b) and not opened:
+                    opened = True
+                    if open_coin_box(b) and (btn := train_button(b, kind, f)):
+                        b.click(*btn, wait=0.8)
                 queued[kind] += 1
     b.close_popups()
     log(f"smart train: queued one each in capped factories {dict(queued)}")
@@ -259,12 +287,18 @@ def train_top(b, kind, keep=0):
     top = max((f["level"] for f in fs), default=0)
     all_idle = [i for i in fs if i["level"] == top and i["idle"]]
     idle = all_idle[:max(0, len(all_idle) - keep)]
-    pressed = set()
+    pressed, opened = set(), False
     for f in idle:
         btn = train_button(b, kind, f)
         if btn:
             b.click(*btn, wait=0.8)
             pressed.add(f["id"])
+            if gold_short(b):
+                if opened or not open_coin_box(b):
+                    break
+                opened = True               # this one and the rest are trained after the 金币砰砰宝箱
+                if btn := train_button(b, kind, f):
+                    b.click(*btn, wait=0.8)
     b.close_popups()
     # count by data, not presses: a press short of gold (or on a popup) queues nothing
     queued = 0
@@ -945,7 +979,7 @@ def build_batch(b, kind, n):
     scene.rally_while_building(b)
     before = {i["id"] for i in buildings(b, kind)}
     count = lambda: len({i["id"] for i in buildings(b, kind)} - before)
-    stalls, coins = 0, kind != "金矿"     # 金矿 short of gold open the 金币砰砰宝箱 once (the player)
+    stalls, coins = 0, False     # short of gold: the 金币砰砰宝箱 is opened once (the player)
     while count() < n and stalls < 4:
         had = count()
         sure = sure_button(b)
