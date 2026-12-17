@@ -288,13 +288,18 @@ def store_free(kind):
 
 def smart_kinds(tops):
     """The kinds to train in: only those whose factories stand on the highest level any kind has (the player: a kind
-    a level behind is not trained, however empty its store), and only while their store has room (a full 车库 means
-    tanks enough), the one with the most free room first. A store not read since the bot started is left out: it may
-    be full. A kind that makes nothing is dropped after SMART_DRY factories."""
+    a level behind is not trained, however empty its store). Of those, a kind whose store is full (or not read since
+    the bot started) gives way to one with room; when none has room they all train (the player: the 55级 兵工厂 were
+    built to train), unless a store is not read yet: then none, and smart_train keeps the skill for the next round.
+    The one with the most free room first. A kind that makes nothing is dropped after SMART_DRY factories."""
     best = max(tops.values(), default=0)
     kinds = [k for k in ("战车", "船", "飞机") if best and tops[FACTORY[k]] == best]
     free = {k: store_free(k) for k in kinds}
-    kinds = sorted((k for k in kinds if free[k]), key=lambda k: -free[k])
+    if any(free[k] for k in kinds):     # a full store gives way to another best-level kind, else it trains anyway
+        kinds = [k for k in kinds if free[k]]
+    elif None in free.values():         # a store not read since the start may have room: the round's expand reads it
+        kinds = []
+    kinds = sorted(kinds, key=lambda k: -(free[k] or 0))
     log(f"smart train: kinds {kinds}, levels {tops}, store room {free}")
     return [FACTORY[k] for k in kinds]
 

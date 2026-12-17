@@ -239,6 +239,9 @@ def close_popups(b):
             continue
         if s["wins"][-1:] == ["MineCaveHomePanel"]:     # its BLOCK tap lands on a mine slot and opens it: back out
             close = [i for i in win if i["path"].endswith("MineCaveHomePanel/title/backBtn")] or close
+        if s["wins"][-1:] == ["AutoAssemlbyPanel"]:     # 自动加入: its red 关闭 (btnClose) switches the auto-join off
+            close = [i for i in win if i["path"].endswith("AutoAssemlbyPanel/close")] or \
+                [i for i in close if i["name"] != "btnClose"]
         if s["wins"][-1:] == ["CSMainUIPanel"]:         # 夺宝奇兵: BLOCK does nothing, only its back arrow closes it
             close = [i for i in win if i["path"].endswith("CSMainUIPanel/title/backBtn")] or close
         block = [i for i in win if i["name"] in ("BLOCK", "bgMask", "mask")]
@@ -332,22 +335,23 @@ GOLD_JS = """(() => {
 
 CHAT_CLAIM_JS = """(() => {
   // the claim buttons pinned at the top of the open chat (NAllianceChatTopNode, one shown at a time): 圣杯 reward,
-  // 联盟聊天 reward (a member's purchase), 国王礼物. Found by their click handler: [x, y, handler] on screen
+  // 联盟聊天 reward (a member's purchase), 国王礼物 (首领向本战区发送礼物). Found as the buttons with a claim handler
+  // inside those nodes (a button's clickEvents name no component in this build): [x, y, node class.handler] on screen
   const want = ['onReceiveClick', 'onReceiveGiftClick'], out = [];
   const r = cc.game.canvas.getBoundingClientRect(), d = cc.view.getDesignResolutionSize();
-  const walk = n => {
-    if (!n.activeInHierarchy) return;
-    const btn = n.getComponent(cc.Button);
-    const h = btn && btn.interactable && (btn.clickEvents || []).map(e => e.handler).find(x => want.includes(x));
-    if (h && /ChatRewardNode|KingGiftNode/.test(btn.clickEvents.find(e => e.handler === h).component)) {
-      const cam = cc.Camera.findCamera(n), box = n.getBoundingBoxToWorld(), cw = cam.node.convertToWorldSpaceAR(cc.v2(0, 0));
-      const k = cam.zoomRatio * r.height / d.height;
-      out.push([Math.round(r.left + r.width / 2 + (box.x + box.width / 2 - cw.x) * k),
-                Math.round(r.top + r.height / 2 - (box.y + box.height / 2 - cw.y) * k), btn.clickEvents[0].component + '.' + h]);
+  for (const cls of ['CSGrailChatRewardNode', 'NAllianceChatRewardNode', 'NThroneKingGiftNode']) {
+    for (const c of cc.director.getScene().getComponentsInChildren(cls)) {
+      if (!c.node.activeInHierarchy) continue;
+      for (const btn of c.node.getComponentsInChildren(cc.Button)) {
+        const h = btn.interactable && btn.node.activeInHierarchy && (btn.clickEvents || []).map(e => e.handler).find(x => want.includes(x));
+        if (!h) continue;
+        const n = btn.node, cam = cc.Camera.findCamera(n), box = n.getBoundingBoxToWorld(), cw = cam.node.convertToWorldSpaceAR(cc.v2(0, 0));
+        const k = cam.zoomRatio * r.height / d.height;
+        out.push([Math.round(r.left + r.width / 2 + (box.x + box.width / 2 - cw.x) * k),
+                  Math.round(r.top + r.height / 2 - (box.y + box.height / 2 - cw.y) * k), cls + '.' + h]);
+      }
     }
-    n.children.forEach(walk);
-  };
-  walk(cc.director.getScene());
+  }
   return out;
 })()"""
 CHAT_POS_JS = """(() => {
@@ -384,7 +388,7 @@ def chat_reward(b):
                 break
             x, y, what = pins[0]
             # a pin that cannot be claimed now (the boxes taken by others, claimed already) stays on: no reward panel
-            if "rewardOutPanel" not in press(b, {"x": x, "y": y}, wait=2.0):
+            if not {"rewardOutPanel", "CommonRewardPanel"} & set(press(b, {"x": x, "y": y}, wait=2.0)):
                 break
             got.append(what)
             close_popups_until(b, "NNewChatMainPrefabV5")     # the reward panel, back to the chat
@@ -1319,15 +1323,19 @@ ENERGY_JS = """(() => {
         return [e.Point, e.PointMax]; } catch (e) { return null; }
 })()"""
 MARCH_CELLS_JS = """(() => {
-  // the world map's march list: [x, y, marchId, gathering] of each march out (gathering: its type icon is
-  // img_march_common_5)
-  const r = cc.game.canvas.getBoundingClientRect(), d = cc.view.getDesignResolutionSize();
+  // the world map's march list: [x, y, marchId, gathering, hero] of each march out. gathering: its type icon is a
+  // resource one (img_march_common_<resource type>, _tower_ for a 超级矿, _alliance_ for a 资料库); hero: the name of
+  // the hero whose icon the cell shows, '' when unknown
+  const r = cc.game.canvas.getBoundingClientRect(), d = cc.view.getDesignResolutionSize(), L = __require('LocalManager').LOCAL;
+  const heroes = {};
+  HeroController.getInstance().getHaveHeroList().forEach(h => { heroes[h._icon.split('/').pop()] = L.getText(h._name); });
   return cc.find('UICanvas').getComponentsInChildren('NWorldMapUIMyMarchCellComponent')
     .filter(c => c.node.activeInHierarchy && c._marchId).map(c => {
       const n = c.node, cam = cc.Camera.findCamera(n), cw = cam.node.convertToWorldSpaceAR(cc.v2(0, 0));
       const w = n.convertToWorldSpaceAR(cc.v2(0, 0)), k = cam.zoomRatio * r.height / d.height;
+      const icon = n.getComponentsInChildren(cc.Sprite).map(s => s.spriteFrame && s.spriteFrame.name).find(x => /^hero_icon/.test(x || ''));
       return [Math.round(r.left + r.width / 2 + (w.x - cw.x) * k) + 19, Math.round(r.top + r.height / 2 - (w.y - cw.y) * k) + 19,
-              String(c._marchId), /img_march_common_5$/.test(c._marchTypeIcon)];
+              String(c._marchId), /img_march_(common|tower|alliance)_\\d+$/.test(c._marchTypeIcon), heroes[icon] || ''];
     });
 })()"""
 
@@ -1339,7 +1347,7 @@ def energy(b):
 
 
 def march_cells(b):
-    """[(x, y, marchId, gathering)] of the marches out; the world map only."""
+    """[(x, y, marchId, gathering, hero)] of the marches out; the world map only."""
     return [tuple(c) for c in b.p.call("Runtime.evaluate", expression=MARCH_CELLS_JS, returnByValue=True)["result"].get("value") or []]
 
 
@@ -1366,6 +1374,13 @@ def tap_middle(b):
 RECALL_ENERGY = 0.8
 
 
+def energy_high(b):
+    """体力 at RECALL_ENERGY of its cap: it goes to 战锤 rallies of our own even while today's 队员奖励次数 last
+    (the player: 体力 is not left full at home)."""
+    e = energy(b)
+    return e is not None and e[0] >= e[1] * RECALL_ENERGY
+
+
 def recall_reason(b):
     """Why gathering marches other than 大郎's and the 粮食 team's come home now, or None: 体力 at RECALL_ENERGY of its
     cap (the player: not called back too often), the radar's 储存任务数 nearly full, or the 联盟机甲 hours (the reset to the droid's end, every day)."""
@@ -1388,10 +1403,11 @@ def recall_main(b):
         return
     to_world(b)
     ids = team_ids()
-    mains = [c for c in march_cells(b) if c[3] and c[2] not in {ids.get(t) for t in CAPPED_TEAMS}]
+    # a team's own march is known by its id, or by its hero when the id is stale (a team sent by hand)
+    mains = [c for c in march_cells(b) if c[3] and c[2] not in {ids.get(t) for t in CAPPED_TEAMS} and c[4] not in GATHER_LOCK]
     if not ids.get("dalang") and mains:     # 大郎's march not known: any gathering march may be his
         return log("gather: 大郎's march not known, 主力 not recalled")
-    for x, y, mid, _ in mains:
+    for x, y, mid, *_ in mains:
         b.click(x, y, wait=1.5)             # the camera centres on the march
         tap_middle(b)
         back = find(b, "win", name="btnFix", text="撤回")
@@ -1569,6 +1585,10 @@ def gather(b):
             continue
         cells = march_cells(b)
         ids = team_ids()
+        mine = [c[2] for c in cells if c[4] in heroes]
+        if mine and ids.get(name) not in {c[2] for c in cells}:     # sent by hand or its id missed: known from now on
+            set_team_id(name, mine[0])
+            ids = team_ids()
         gathering = sum(1 for c in cells if c[3] and c[2] in {ids.get(t) for t in CAPPED_TEAMS})
         if ids.get(name) in {c[2] for c in cells} or out[0] >= out[1]:
             continue
@@ -1885,7 +1905,7 @@ def hunt(b):
     if auto is None:
         log("hunt: 自动打野 state unreadable, hunting anyway")
     if not b.on("hunt"):
-        if "战锤" in _rally_used_up and start_rallies(b):
+        if ("战锤" in _rally_used_up or energy_high(b)) and start_rallies(b):
             _hunt_last = time.time()
         return
     _hunt_last = time.time()
@@ -1903,7 +1923,7 @@ def hunt(b):
         sent += 1
     log(f"hunt: {sent} attacks sent")
     close_popups(b)
-    if "战锤" in _rally_used_up:        # 体力 the 黑暗军团 left (none found, too strong, queues): our own 战锤
+    if "战锤" in _rally_used_up or energy_high(b):     # 体力 the 黑暗军团 left (none found, too strong, queues): our own 战锤
         start_rallies(b)
 
 
@@ -1911,8 +1931,8 @@ RALLY_COST = 10            # 体力 a 战锤 rally of our own takes
 
 
 def start_rallies(b):
-    """Once today's 战锤 队员奖励次数 are used up (auto_rally), the 体力 the 黑暗军团 leave (hunt) goes to 战锤 rallies
-    of our own: 搜索 → 集结 → 战锤-4000 → 搜索 (the level as the player left it) → 集结 -10 → 琪琪 and one unit
+    """Once today's 战锤 队员奖励次数 are used up (auto_rally), or with 体力 at RECALL_ENERGY of its cap (energy_high),
+    the 体力 the 黑暗军团 leave (hunt) goes to 战锤 rallies of our own: 搜索 → 集结 → 战锤-4000 → 搜索 (the level as the player left it) → 集结 -10 → 琪琪 and one unit
     (rally_march). One strong unit beats it alone (a 92M unit, a 37.1M lv49). While 体力 stays above 打怪保留体力 plus 10
     and a queue is free, at most 3. True when one went."""
     import tools
@@ -2204,8 +2224,8 @@ def hunt5(b, kind):
             continue
         blind = 0
         # the mode's hunt out: wait till it is home. A join of 自动加入 or a 卡车 out does not hold the next send.
-        # With its id not known, any march but a gathering one holds it; a 资料库 march reads as no gathering one,
-        # so the teams' own marches (team_ids) are left out
+        # With its id not known, any march but a gathering one holds it; a team's march on its way to the field reads
+        # as no gathering one till it gathers, so the teams' own marches (team_ids) are left out
         teams = set(team_ids().values())
         if hunt_id and hunt_id not in {c[2] for c in cells} or \
                 hunt_id == "" and not any(not c[3] and c[2] not in teams for c in cells):
