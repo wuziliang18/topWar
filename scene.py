@@ -3,6 +3,7 @@ red dot and screen spot. Each step reads first and clicks only what is there; wa
 sleeping a fixed time. Clicks stay real mouse clicks, so the game runs its own click handling."""
 import json
 import os
+import datetime
 import re
 import time
 
@@ -701,6 +702,222 @@ def talent(b):
     close_popups(b)
 
 
+FORMATION_EVERY = 3600
+FORMATION_HEAD = 1001       # 军阵：狂鲨, the 主力's: the others (毒蝎、战鹰, open at 57级) stay under its level
+TALENT_POINT = 29           # ResourceType.FormationV2TalentPoint
+_formation_last = 0.0
+FORMATION_JS = """(fid => {
+  // 军阵 fid: [[军阵通用升级手册 needed for 升级, had], [全息图 needed for 升阶, had]]; [0, 0] at the top; null unreadable
+  try {
+    const F = __require('FightFormationAdvController').default.Instance, U = __require('DataCenter').DATA.UserData;
+    const need = c => { const u = c && String(c.upgrade || '').split('|'); return u && u[1] ? [Number(u[1]), U.getItemAmount(Number(u[0]))] : [0, 0]; };
+    return [F.checkAdvIsMaxLevel(fid) ? [0, 0] : need(F.getAdvFormationLevelConfig(fid, F.getAdvFormationLevel(fid))),
+            need(F.getAdvFormationQualityLevelConfig(fid, F.getAdvFormationQuality(fid)))];
+  } catch (e) { return null; }
+})"""
+FORMATION_LIST_JS = """((head) => {
+  // the open 军阵 as {id, name, up, star}: up when its next level is the cheapest one (in 军阵通用升级手册, which all
+  // share) and the bag holds it, star when its own 全息图 pay the next 升阶. Every level gives a 天赋点 whichever
+  // 军阵 it is, so the cheap levels go first; none passes head's level, the one the first march takes
+  // (selectDefaultAdvFormation: highest level first)
+  try {
+    const F = __require('FightFormationAdvController').default.Instance, U = __require('DataCenter').DATA.UserData;
+    const T = __require('TableManager').TABLE, L = __require('LocalManager').LOCAL;
+    const cost = c => { const u = c && String(c.upgrade || '').split('|'); return u && u[1] ? [Number(u[1]), U.getItemAmount(Number(u[0]))] : null; };
+    const ids = Object.keys(F._advFormation || {}).map(Number).sort((a, b) => a - b), top = F.getAdvFormationLevel(head);
+    const out = ids.map(id => {
+      const lv = F.getAdvFormationLevel(id), q = cost(F.getAdvFormationQualityLevelConfig(id, F.getAdvFormationQuality(id)));
+      const up = F.checkAdvIsMaxLevel(id) || (id !== head && lv >= top) ? null : cost(F.getAdvFormationLevelConfig(id, lv));
+      return {id, name: L.getText(T.getTableDataById('formationV2', String(id)).name).replace(/^.*：/, ''), lv, cost: up,
+              star: !!q && q[1] >= q[0]};
+    });
+    const best = out.filter(f => f.cost).sort((a, b) => a.cost[0] - b.cost[0])[0];
+    out.forEach(f => { f.up = f === best && f.cost[1] >= f.cost[0]; });
+    return out;
+  } catch (e) { return null; }
+})"""
+FORMATION_TALENT_JS = """(() => {
+  // 军阵天赋: {pts, group, x, y} for the node to 研究 next: open (its 前置 at their top), not at its own top, and the
+  // 天赋点 pay its research_need; 狂鲨's tree first, row by row from the top, 陆军 (left) first in a row. Nodes with a
+  // choice (进化之鲨…: getGroupIsCanChange) are the player's. x, y its screen point when the 天赋 panel shows it.
+  // {pts, group: 0} before the server's list came (the panel asks for it); null when nothing can be learnt
+  try {
+    const F = __require('FightFormationAdvController').default.Instance, D = __require('DataCenter').DATA, T = __require('TableManager').TABLE;
+    const pts = D.UserData.Resource.getResource(__POINT__);
+    if (!F.isReqSeverTalent) return pts >= 6 ? {pts, group: 0} : null;
+    const info = id => T.getTableDataById('formationV2_talent_info', String(id));
+    const learnt = (F.serverFormationV2Talent || []).map(info);
+    const c = [];
+    for (const t of Object.values(T.getTableGroup('formationV2_talent_tree'))) {
+      if (F.getGroupIsCanChange(t.id)) continue;
+      const now = learnt.find(i => i.group === t.id), lv = now ? now.formation_talent_lv : 0;
+      const row = ((F.formationTalentCfgData[t.id] || {})[1] || {})[lv];
+      if (lv >= t.max_lv || !row || pts < Number(row.research_need)) continue;
+      if (!F.getTalentIsActive(row.id, String(t.relation).split('|'))) continue;
+      const [x, y] = String(t.position).split(';').map(Number);
+      c.push({group: t.id, key: [t.id >= 2000000 ? 1 : 0, y, x]});
+    }
+    c.sort((a, b) => a.key[0] - b.key[0] || a.key[1] - b.key[1] || a.key[2] - b.key[2]);
+    if (!c.length) return null;
+    const out = {pts, group: c[0].group, x: null, y: null};
+    let item = null; const f = n => { if (item) return; const s = n.name === 'FightFormationAdvTalentItem' && n.activeInHierarchy &&
+      n._components.find(k => k._groupId === out.group); if (s) item = n; else n.children.forEach(f); };
+    let panel = null; const g = n => { if (panel) return; if (n.name === 'FightFormationAdvTalentPanel' && n.activeInHierarchy) panel = n;
+      else n.children.forEach(g); };
+    g(cc.director.getScene());
+    if (panel) f(panel);
+    const view = panel && panel.getChildByName('New ScrollView');
+    if (item && view) {
+      const box = item.getBoundingBoxToWorld(), vb = view.getBoundingBoxToWorld();
+      if (box.y >= vb.y && box.y + box.height <= vb.y + vb.height) {
+        const w = cc.v2(box.x + box.width / 2, box.y + box.height / 2), cam = cc.Camera.findCamera(item);
+        const cw = cam.node.convertToWorldSpaceAR(cc.v2(0, 0)), r = cc.game.canvas.getBoundingClientRect();
+        const k = cam.zoomRatio * r.height / cc.view.getDesignResolutionSize().height;
+        out.x = Math.round(r.left + r.width / 2 + (w.x - cw.x) * k); out.y = Math.round(r.top + r.height / 2 - (w.y - cw.y) * k);
+      }
+    }
+    return out;
+  } catch (e) { return null; }
+})()""".replace("__POINT__", str(TALENT_POINT))
+FORMATION_SCIENCE_JS = """(() => {
+  // 军阵科技 (突击阵 … 掠翼阵, types 1-5, the lobby's nodes of the same names): the type whose next level, with every
+  // item it costs in the bag, adds the most power (formationV2_science.power is the level's total) per
+  // 军阵通用手册 (2800000); null when none can be paid
+  try {
+    const F = __require('FightFormationAdvController').default.Instance, U = __require('DataCenter').DATA.UserData;
+    const rows = Object.values(__require('TableManager').TABLE.getTableGroup('formationV2_science'));
+    let best = null;
+    for (const t of [1, 2, 3, 4, 5]) {
+      const lv = ((F._formationData[t] || {})[t] || {}).lv || 0;
+      const at = n => rows.find(r => r.type === t && r.level === n), next = at(lv + 1);
+      if (!next) continue;
+      const cost = String(next.upgrade || '').split(',').map(x => x.split('|').map(Number)).filter(x => x[1]);
+      if (!cost.length || cost.some(([id, n]) => U.getItemAmount(id) < n)) continue;
+      const books = (cost.find(([id]) => id === 2800000) || [0, 1])[1];
+      const gain = next.power - (lv ? (at(lv) || {}).power || 0 : 0), rate = gain / books;
+      if (!best || rate > best.rate) best = {type: t, level: lv, rate};
+    }
+    return best;
+  } catch (e) { return null; }
+})()"""
+
+
+def formation_show(b, name):
+    """Show 军阵：name in the open NFightFormationAdvMain: 切换, then its item in the list (the list closes itself)."""
+    t = find(b, "win", name="switch")
+    if not t or "NFightFormationAdvMainSelect" not in press(b, t, wait=1.2):
+        return False
+    i = find(b, "win", name="itemNode", text=name)
+    if not i:
+        close_popups_until(b, "NFightFormationAdvMain")
+        return False
+    press(b, i, wait=1.2)
+    close_popups_until(b, "NFightFormationAdvMain")
+    return True
+
+
+def formation_press(b, fid, k, tab, label):
+    """On the shown 军阵, its tab (升级 / 升阶) and that button while FORMATION_JS says fid can pay it; the presses made."""
+    ask = lambda: run_js(b, f"{FORMATION_JS}({fid})")
+    t = find(b, "win", name=tab)
+    if not t:
+        return 0
+    b.click(t["x"], t["y"], wait=1.5)
+    n = 0
+    for _ in range(10):
+        v = ask()
+        go = find(b, "win", name="study")
+        if not v or not v[k][0] or v[k][1] < v[k][0] or not go or go["text"] != label:
+            break
+        press(b, go, wait=2.0)
+        ok = next((j for j in buttons(b, "win") if j["text"] == "确定"), None)
+        if ok:
+            b.click(ok["x"], ok["y"], wait=1.0)
+        close_popups_until(b, "NFightFormationAdvMain")
+        if ask() == v:          # nothing spent: the game refused it
+            break
+        n += 1
+        if k == 0:              # one level, then FORMATION_LIST_JS picks again (the cheapest may be another 军阵 now)
+            break
+    return n
+
+
+def formation(b):
+    """军阵 (the island's BtnFormation), every 军阵 open (狂鲨; 毒蝎、战鹰 from 57级). 升级: the 军阵通用升级手册 all
+    share go to the cheapest next level, one at a time (FORMATION_LIST_JS: every level gives a 天赋点; none passes
+    狂鲨). 升阶 each one its own 全息图 pay for (the player). Each press shows a result popup closed by its 确定. 专精
+    is left to the player. Then 天赋: the next node FORMATION_TALENT_JS names, its 研究 while the 天赋点 last, and
+    科技 (lobby): the affordable level that adds the most power per 军阵通用手册 (FORMATION_SCIENCE_JS), again until
+    none can be paid (the player)."""
+    global _formation_last
+    if time.time() - _formation_last < FORMATION_EVERY:
+        return
+    _formation_last = time.time()
+    fs = lambda: run_js(b, f"{FORMATION_LIST_JS}({FORMATION_HEAD})") or []
+    sci = lambda: run_js(b, FORMATION_SCIENCE_JS)
+    tal = lambda: run_js(b, FORMATION_TALENT_JS)
+    if not any(f["up"] or f["star"] for f in fs()) and not sci() and not tal():
+        return
+    get = lambda: map_button(b, "BtnFormation/posNode/BtnEmpty")
+    if not get() or not pan_to(b, get):
+        return log("formation: button not on the map")
+    i = get()
+    b.click(i["x"], i["y"], wait=2.0)
+    if "NFightFormationAdvMain" not in wins(b):
+        return close_popups(b)
+    done = []
+    for f in fs():                  # 升阶 first: its own 全息图, nothing shared
+        if f["star"] and formation_show(b, f["name"]):
+            done += [f"{f['name']} 升阶"] * formation_press(b, f["id"], 1, "toggle1", "升阶")
+    for _ in range(20):
+        f = next((f for f in fs() if f["up"]), None)
+        if not f or not formation_show(b, f["name"]) or not formation_press(b, f["id"], 0, "toggle3", "升级"):
+            break
+        done.append(f"{f['name']} {f['lv'] + 1}")
+    t = tal() and find(b, "win", name="talent")
+    if t and "FightFormationAdvTalentPanel" in press(b, t, wait=2.0):
+        for _ in range(30):
+            pick = tal()
+            if not pick or not pick["group"] or pick["x"] is None:
+                if pick and pick["group"]:
+                    log(f"formation: 天赋 {pick['group']} not on screen")
+                break
+            b.click(pick["x"], pick["y"], wait=1.2)
+            go = find(b, "win", name="studyBtn")
+            if not go or "研究" not in go["text"]:
+                break
+            press(b, go, wait=1.5)
+            close_popups_until(b, "FightFormationAdvTalentPanel")
+            after = tal()
+            if after and after["pts"] == pick["pts"]:   # nothing spent: the game refused it
+                break
+            done.append(f"天赋 {pick['group']}")
+        close_popups_until(b, "NFightFormationAdvMain")
+    names = {1: "突击阵", 2: "攻坚阵", 3: "防御阵", 4: "全御阵", 5: "掠翼阵"}
+    lobby = sci() and find(b, "win", name="lobby")
+    if lobby and "FightFormationAdvLobby" in press(b, lobby, wait=2.0):
+        for _ in range(10):
+            pick = sci()
+            node = pick and find(b, "win", name=str(pick["type"]), path="FightFormationAdvLobby/content/formation/")
+            if not node:
+                break
+            b.click(node["x"], node["y"], wait=1.2)
+            go = find(b, "win", name="btnStudy")
+            if not go or go["text"] != "升级":
+                break
+            press(b, go, wait=2.0)
+            ok = next((j for j in buttons(b, "win") if j["text"] == "确定"), None)
+            if ok:
+                b.click(ok["x"], ok["y"], wait=1.0)
+            close_popups_until(b, "FightFormationAdvLobby")
+            after = sci()
+            if after == pick:       # nothing spent: the game refused it
+                break
+            done.append(f"{names[pick['type']]} {pick['level'] + 1}")
+    log(f"formation: {done or 'nothing pressed'}")
+    close_popups(b)
+
+
 COUNTER_EVERY = 600
 _counter_last = 0.0
 COUNTER_JS = r"""((what) => {
@@ -1005,13 +1222,13 @@ RUIN_ITEM_JS = """(() => {
   const left = text(dlg).find(t => /^\\d+:\\d\\d:\\d\\d$/.test(t)) || '';
   return {rows: rows.map(t => t.find(x => /[\\u4e00-\\u9fa5]/.test(x)) || ''), taken: rows.some(t => t.includes('已领取')), left};
 })()"""
-RUIN_ITEM_PICK = "大体力药剂"      # the player's pick of the 遗迹道具 (50 体力)
+RUIN_ITEM_PICK = ("大体力药剂", "金币砰砰宝箱")     # the player's picks of the 遗迹道具, the first one offered: 50 体力, else gold
 _ruin_item_next = 0.0           # when the 遗迹道具 is looked at again: the period's end once this one's item is taken
 
 
 def ruin_item(b):
     """联盟领地 → 遗迹 → the alliance's 远古遗迹-道具 (in whichever 1/2/3级遗迹 list it shows) → 遗迹道具: claim
-    RUIN_ITEM_PICK, one item a period. Taken already (by us or by hand): looked at again when the period ends."""
+    the first of RUIN_ITEM_PICK it offers, one item a period. Taken already (by us or by hand): looked at again when the period ends."""
     global _ruin_item_next
     if time.time() < _ruin_item_next:
         return
@@ -1049,10 +1266,11 @@ def ruin_item(b):
                 _ruin_item_next = time.time() + period
             got = f"taken already, next in {v['left']}"
             break
-        if RUIN_ITEM_PICK not in v["rows"]:
-            got = f"no {RUIN_ITEM_PICK} in {v['rows']}"
+        pick = next((p for p in RUIN_ITEM_PICK if p in v["rows"]), None)
+        if not pick:
+            got = f"none of {RUIN_ITEM_PICK} in {v['rows']}"
             break
-        path = f"/content/{v['rows'].index(RUIN_ITEM_PICK)}/New Layout/btnReceive"
+        path = f"/content/{v['rows'].index(pick)}/New Layout/btnReceive"
         btn = next((i for i in read(b)["buttons"] if i["path"].endswith(path)), None)
         if btn and not btn["on"]:
             scroll_into_view(b, btn, buttons(b, "win"))
@@ -1063,11 +1281,11 @@ def ruin_item(b):
             if ok:
                 press(b, ok, wait=1.5)
             v2 = dialog()
-            got = f"claimed {RUIN_ITEM_PICK}" if not v2 or v2["taken"] else f"tapped {RUIN_ITEM_PICK}, not taken"
+            got = f"claimed {pick}" if not v2 or v2["taken"] else f"tapped {pick}, not taken"
             if m and (not v2 or v2["taken"]):
                 _ruin_item_next = time.time() + period
         else:
-            got = f"{RUIN_ITEM_PICK} 领取 not on screen"
+            got = f"{pick} 领取 not on screen"
         break
     log(f"ruin item: {got or '遗迹道具 not found'}")
     close_popups(b)
@@ -1125,9 +1343,9 @@ def to_world(b):
 
 
 def march_full(b):
-    """True when every march queue is out (行军 3/3), or was a moment ago; then hunt, radar attacks and rallies are
+    """True when every march queue is out (行军 3/3), or was a moment ago; then hammer, radar attacks and rallies are
     skipped instead of opening the paid AddMarchUINode offer (gather reads 行军 itself and sends as soon as a queue is
-    free). Reads the world map label; None elsewhere."""
+    free). Reads march_out: the world map label, else the player's data; None when neither."""
     global _march_full_until
     if time.time() < _march_full_until:
         return True
@@ -1261,6 +1479,39 @@ def pick_heroes(b, names):
 GATHER_LOCK = GATHER_HEROES + FOOD_HEROES     # only gather sends these: every other march swaps them out (guard_heroes)
 
 
+SLOT_HEROES_JS = r"""(() => {
+  // the open NBattleMain's hero slots in order: each slot's hero name from its TroopsHeadItem's hero data, '' for an
+  // empty slot; null when a slot cannot be read (then the slots are set by hand as before)
+  const root = cc.find('UICanvas/PopLayer/NBattleMain'), C = cc.js._registeredClassNames['TroopsHeadItem'];
+  if (!root || !C) return null;
+  const L = __require('LocalManager').LOCAL, up = n => { for (; n; n = n.parent) if (n.name === 'Herobgnode') return true; return false; };
+  const items = root.getComponentsInChildren(C).filter(c => c.node.activeInHierarchy && up(c.node));
+  if (!items.length) return null;
+  const names = items.map(c => {
+    for (const k of Object.keys(c)) { const v = c[k]; if (v && typeof v === 'object' && typeof v._name === 'string' && v._id !== undefined) return L.getText(v._name); }
+    return null;
+  });
+  return names.some(n => n === null) ? null : names;
+})()"""
+
+
+def heroes_ready(b, names=()):
+    """The open NBattleMain's hero slots already hold names, the first in slot 1 and so on, and no gathering hero
+    (GATHER_LOCK): the panel keeps the last march's heroes, so the pickers need not be opened (the player). False when
+    the slots cannot be read."""
+    now = b.p.call("Runtime.evaluate", expression=SLOT_HEROES_JS, returnByValue=True)["result"].get("value")
+    return bool(now) and list(now[:len(names)]) == list(names) and not set(now) & set(GATHER_LOCK)
+
+
+def set_heroes(b, names=()):
+    """names into the hero slots and no gathering hero in any, unless they stand so already (heroes_ready)."""
+    if heroes_ready(b, names):
+        return
+    if names:
+        pick_heroes(b, names)
+    guard_heroes(b)
+
+
 def guard_heroes(b):
     """On the open NBattleMain, put the strongest listed hero outside GATHER_LOCK into any slot holding a gathering
     hero: the panel keeps the heroes of the last march, so a hunt, rally, truck or radar march would take them."""
@@ -1303,14 +1554,19 @@ def rally_march(b, own=False):
     """出征 a rally from the open NBattleMain with one unit, the strongest in reserve: a rally pays its 队员奖励 per
     member whatever it brings, and a full lineup would take the places other members need. No gathering hero goes.
     A rally of our own (own) takes 琪琪 first: her 透视眼镜 takes 2 体力 off a 战锤 as off a 黑暗军团."""
-    clear_lineup(b)
-    if own:
-        pick_heroes(b, HUNT_HEROES)
-    guard_heroes(b)
-    seen = [u for u in battle_state(b).get("reserve", []) if u["seen"]]
-    if seen:
-        u = max(seen, key=lambda u: u["p"])
-        b.click(u["x"], u["y"], wait=0.6)
+    set_heroes(b, HUNT_HEROES if own else ())
+    st = battle_state(b)
+    seen = [u for u in st.get("reserve", []) if u["seen"]]
+    mine = st.get("mine") or []
+    # the last march's lineup is kept: one unit at least as strong as any in reserve is the lineup already
+    if len(mine) == 1 and mine[0]["p"] >= max((u["p"] for u in seen), default=0):
+        seen = mine
+    else:
+        clear_lineup(b)
+        seen = [u for u in battle_state(b).get("reserve", []) if u["seen"]]
+        if seen:
+            u = max(seen, key=lambda u: u["p"])
+            b.click(u["x"], u["y"], wait=0.6)
     march = find(b, "win", text="出征") or find(b, "win", name="button", text="战斗")     # our own 战锤 rally showed 战斗
     went = bool(seen) and bool(march) and safe(march) and "NBattleMain" not in press(b, march, wait=2.0)
     if march_refused(b):
@@ -1347,6 +1603,15 @@ FOOD_FIELD = (941, 534, "粮食")
 # for hunting. A 金矿 field pays about what the base's 金矿 make in a few minutes an hour (the player), so no team
 # gathers gold
 GATHER_TEAMS = (("dalang", *OIL_FIELD, GATHER_HEROES), ("food", *FOOD_FIELD, FOOD_HEROES))
+STOCK_JS = """(() => { const r = __require('DataCenter').DATA.UserData._resourceData; return [r._oila, r._soil]; })()"""   # 石油, 粮食
+
+
+def library_team(b):
+    """The team that takes an open 资料库 (the player): the one whose own field pays the resource there is more of,
+    so the scarcer one keeps being gathered. 粮食 (凯特库里's team, with its 采集 bonus) under 石油: 大郎 goes there,
+    else the 粮食 team."""
+    v = b.p.call("Runtime.evaluate", expression=STOCK_JS, returnByValue=True)["result"].get("value")
+    return "dalang" if v and v[1] < v[0] else "food"
 CAPPED_TEAMS = ("dalang", "food")
 FOOD_QUEUES = 3             # the 粮食 team goes only with this many march queues or more
 GATHER_RETRY = 600          # a team's heroes not home or no field found: it tries again after this long
@@ -1412,13 +1677,6 @@ def tap_middle(b):
 RECALL_ENERGY = 0.8
 
 
-def energy_high(b):
-    """体力 at RECALL_ENERGY of its cap: it goes to 战锤 rallies of our own even while today's 队员奖励次数 last
-    (the player: 体力 is not left full at home)."""
-    e = energy(b)
-    return e is not None and e[0] >= e[1] * RECALL_ENERGY
-
-
 def recall_reason(b):
     """Why gathering marches other than 大郎's and the 粮食 team's come home now, or None: 体力 at RECALL_ENERGY of its
     cap (the player: not called back too often), the radar's 储存任务数 nearly full, or the 联盟机甲 hours (the reset to the droid's end, every day)."""
@@ -1432,31 +1690,68 @@ def recall_reason(b):
     return None
 
 
+def recall_march(b, x, y):
+    """撤回 (free) the gathering march at (x, y) of the world map's march list; its load comes home with it. True when
+    pressed. Ends on the world map."""
+    global _march_full_until
+    b.click(x, y, wait=1.5)             # the camera centres on the march
+    tap_middle(b)
+    back = find(b, "win", name="btnFix", text="撤回")
+    ok = bool(back and "采集量" in tips(b))
+    if ok:
+        press(b, back, wait=1.5)
+        _march_full_until = 0.0
+    close_popups(b)
+    to_world(b)
+    return ok
+
+
+def temp_marches(cells, ids):
+    """The temp gathering marches among cells (march_cells), the ones recall_main, library_first and launch_tower may
+    call back: neither CAPPED_TEAMS' by the marchId in ids (team_ids) nor with a GATHER_LOCK hero (a team's own march
+    whose id is stale, a team sent by hand). None when there are some but 大郎's march is not known: any may be his."""
+    temp = [c for c in cells if c[3] and c[2] not in {ids.get(t) for t in CAPPED_TEAMS} and c[4] not in GATHER_LOCK]
+    return None if temp and not ids.get("dalang") else temp
+
+
+def library_first(b):
+    """An alliance 资料库 open with none of ours on it comes before all other gathering (the player): the team
+    library_team picks goes there once home (out gathering it is left alone: the player), and with the team home and
+    no queue free a temp gathering march (not the teams') is recalled. The 资料库 (library_open) or None."""
+    lib = library_open(b)
+    if not lib:
+        return None
+    to_world(b)
+    out = march_out(b)
+    team = library_team(b)
+    if not out or team == "food" and out[1] < FOOD_QUEUES:
+        return lib
+    cells, ids = march_cells(b), team_ids()
+    heroes = FOOD_HEROES if team == "food" else GATHER_HEROES
+    mine = next((c for c in cells if c[2] == ids.get(team) or c[4] in heroes), None)
+    if mine:        # out: the 资料库 waits for it to come home
+        return lib
+    temp = out[0] >= out[1] and next(iter(temp_marches(cells, ids) or ()), None)
+    if temp and recall_march(b, temp[0], temp[1]):
+        log(f"gather: {temp[4] or 'a march'} recalled to free a queue for {lib[3]}")
+    return lib
+
+
 def recall_main(b):
     """Gathering marches other than CAPPED_TEAMS' (team_ids: the player's own) come home for
     recall_reason. Their gathered load comes home with them. Field popup → 撤回 (free)."""
-    global _march_full_until
     why = recall_reason(b)
     if not why:
         return
     to_world(b)
-    ids = team_ids()
-    # a team's own march is known by its id, or by its hero when the id is stale (a team sent by hand)
-    mains = [c for c in march_cells(b) if c[3] and c[2] not in {ids.get(t) for t in CAPPED_TEAMS} and c[4] not in GATHER_LOCK]
-    if not ids.get("dalang") and mains:     # 大郎's march not known: any gathering march may be his
+    mains = temp_marches(march_cells(b), team_ids())
+    if mains is None:
         return log("gather: 大郎's march not known, 主力 not recalled")
     recalled = False
-    for x, y, mid, *_ in mains:
-        b.click(x, y, wait=1.5)             # the camera centres on the march
-        tap_middle(b)
-        back = find(b, "win", name="btnFix", text="撤回")
-        if back and "采集量" in tips(b):
-            press(b, back, wait=1.5)
-            _march_full_until = 0.0
+    for x, y, *_ in mains:
+        if recall_march(b, x, y):
             log(f"gather: recalled 主力 ({why})")
             recalled = True
-        close_popups(b)
-        to_world(b)
     close_popups(b)
     if recalled:    # the queues it freed go to 自动加入: 战锤 and 难民营 are ticked and it is on, read now (the player)
         global _rally_last, _rally_read
@@ -1533,6 +1828,131 @@ def gather_library(b, names, lib):
     return None
 
 
+TOWER_JS = """(() => {
+  // 发射井占领 (Tuesdays 22:00, 2 hours): [start, end, now, the silos our alliance holds as [id, x, y]]
+  const D = __require('DataCenter').DATA, U = D.UserData, d = U.LaunchTowerData, T = __require('TableManager').TABLE;
+  const aid = U.Alliance && U.Alliance.Aid;
+  if (!d || !d.start || !aid) return null;
+  const ours = d.list.filter(x => x.owner === aid).map(x => {
+    const r = T.getTableDataById('throne_v2', String(x.id)) || {};
+    return [x.id, r.pos_x, r.pos_y];
+  });
+  return [d.start, d.end, D.ServerTime, ours];
+})()"""
+ENTITY_SPOT_JS = """((type, tx, ty) => {
+  // screen point of the loaded world-map entity of a type at tile (tx, ty) (the 发射井 is type 10), or null
+  const W = __require('NWorldMapData').default.instance, cam = cc.Camera.cameras.find(c => c.node.name === 'Main Camera');
+  if (!cam) return null;
+  const r = cc.game.canvas.getBoundingClientRect(), d = cc.view.getDesignResolutionSize(), k = cam.zoomRatio * r.height / d.height;
+  let t = null;
+  W.entities.forEach(e => { if (e.type === type && e.tileX === tx && e.tileY === ty) t = e; });
+  return t ? [Math.round(r.left + r.width / 2 + (t.screenX - cam.node.x) * k), Math.round(r.top + r.height / 2 - (t.screenY - cam.node.y) * k)] : null;
+})"""
+GOTO_TILE_JS = """((x, y) => {
+  // the world map's camera to tile (x, y) of our server (the game's own jump, as a coordinate link does)
+  const W = __require('WorldMapTools'), U = __require('DataCenter').DATA.UserData;
+  (W.default || W).goToWorldMapByPos({x: x, y: y, s: U.ServerId});
+  return true;
+})"""
+
+
+def goto_tile(b, x, y):
+    """The world map centred on tile (x, y). True when the game took the jump."""
+    to_world(b)
+    ok = run_js(b, f"{GOTO_TILE_JS}({x}, {y})")
+    time.sleep(2.5)
+    return bool(ok)
+
+
+TOWER_HEROES = ("琪琪",)        # 主力 (the player): the lineup's preset 琪琪 and her partner go
+TOWER_RECALL_WAIT = 180        # seconds a recalled temp march gets to come home; the tower step runs this much longer
+_tower_done = 0         # the start of the 发射井占领 the 主力 was sent to
+_tower_day = ""         # the day the 发射井占领 was last announced in the log
+
+
+def launch_tower(b):
+    """发射井占领 (the player): once a week, as it opens, the 主力 goes into a 发射井 our alliance holds (增援), and
+    stays there scoring by the minute. A temp gathering march (not 大郎's or the 粮食 team's) is recalled first when no
+    queue is free. Nothing is attacked: with no 发射井 ours yet, it waits for the next round. The camera reaches the
+    发射井 by the game's coordinate jump (goto_tile)."""
+    global _tower_done, _tower_day
+    import tools
+    v = run_js(b, TOWER_JS)
+    if not v:
+        return
+    start, end, now, ours = v
+    day = datetime.datetime.fromtimestamp(start).strftime("%m-%d")
+    if day == datetime.datetime.fromtimestamp(now).strftime("%m-%d") and _tower_day != day:
+        _tower_day = day
+        log(f"tower: 发射井占领 today {datetime.datetime.fromtimestamp(start):%H:%M}-{datetime.datetime.fromtimestamp(end):%H:%M}")
+    if not start <= now < end - 600 or _tower_done == start:
+        return
+    if not ours:
+        return log("tower: no 发射井 ours yet")
+    home = run_js(b, "(() => { const L = __require('LocalManager').LOCAL; return HeroController.getInstance()"
+                     ".getHaveHeroList().filter(h => !h._state).map(h => L.getText(h._name)); })()") or []
+    if not all(h in home for h in TOWER_HEROES):
+        return log("tower: 琪琪 not home")
+    close_popups(b)
+    to_world(b)
+    out = march_out(b)
+    if out and out[0] >= out[1]:
+        temp = next(iter(temp_marches(march_cells(b), team_ids()) or ()), None)
+        if not temp or not recall_march(b, temp[0], temp[1]):
+            return log("tower: no queue free and no temp gathering march to recall")
+        log(f"tower: {temp[4]} recalled for the 主力")
+        for _ in range(TOWER_RECALL_WAIT // 3):     # the recalled march has to come home before its queue is free
+            time.sleep(3)
+            m = run_js(b, MARCH_DATA_JS)
+            if m and m[0] < m[1]:
+                break
+        else:
+            return log("tower: the recalled march is not home yet")
+    tid, tx, ty = ours[0]
+    if not goto_tile(b, tx, ty):
+        return log(f"tower: could not reach 发射井 {tid} ({tx},{ty})")
+    spot = None
+    for _ in range(10):
+        spot = run_js(b, f"{ENTITY_SPOT_JS}(10, {tx}, {ty})")
+        if spot and 200 < spot[0] < 1400 and 200 < spot[1] < 700:
+            break
+        if spot:
+            tools.drag(b, (800, 450), (800 + max(-500, min(500, 800 - spot[0])), 450 + max(-250, min(250, 450 - spot[1]))))
+        time.sleep(1.0)
+    if not spot:
+        return log(f"tower: 发射井 {tid} not on the map")
+    b.click(spot[0], spot[1], wait=2.0)
+    r = find(b, "win", name="btnReinforce")
+    if "FightLaunchTowerPopup" not in wins(b) or not r:
+        close_popups(b)
+        return log("tower: no 增援 on the 发射井")
+    if "NBattleMain" not in press(b, r, wait=2.5):
+        close_popups(b)
+        return log("tower: 增援 did not open the lineup")
+    # the panel keeps the last march's heroes and 一键上阵 fills only the troops: 琪琪 goes into slot 1 first, as
+    # hunt5_one does, since the heroes set how many units the march takes
+    if not heroes_ready(b, TOWER_HEROES):
+        if len(pick_heroes(b, TOWER_HEROES)) < len(TOWER_HEROES):
+            clear_lineup(b)
+            close_popups(b)
+            return log(f"tower: {'/'.join(TOWER_HEROES)} could not be put into the lineup")
+        guard_heroes(b)
+    quick = find(b, "win", text="一键上阵")
+    if quick:
+        press(b, quick, wait=1.0)
+    go = next((x for x in buttons(b, "win") if x["name"] == "button" and x["text"].startswith("战斗")), None)
+    before = (run_js(b, MARCH_DATA_JS) or [0])[0]
+    if go:
+        press(b, go, wait=3.0)
+    after = (run_js(b, MARCH_DATA_JS) or [0])[0]
+    close_popups(b)
+    if after > before:
+        _tower_done = start
+        log(f"tower: 主力 sent into 发射井 {tid} ({tx},{ty})")
+    else:
+        log(f"tower: the 主力 did not leave for 发射井 {tid}")
+
+
 COS_JS = """(() => {
   // 圣诞魔法变装秀 (activity type 113): [used today, daily cap (type_para2), magic ready at (lastCosEndTime)] or null
   const AC = __require('ActivityController').ActivityController.Instance;
@@ -1604,24 +2024,27 @@ def castle_cos(b):
 
 def gather(b):
     """采集 on the world map by the GATHER_TEAMS: 大郎 (GATHER_HEROES) to a 石油 field, and with 3 march queues or more
-    a 粮食 team (FOOD_HEROES) to a 粮食 field, or to an alliance 资料库 while one is open (library_open).
+    a 粮食 team (FOOD_HEROES) to a 粮食 field. While an alliance 资料库 is open with none of ours on it (library_open),
+    the team library_team picks goes there instead: the other keeps the scarcer resource coming.
     大郎's and the 粮食 team's marches (CAPPED_TEAMS) take at most all queues but one: that one stays for 主力's hunts.
     A team whose march is not out goes again as soon as a queue is free: the troops that came home are merged first
-    (merge_home_troops), then gather_one or gather_library. Runs before hunt every round,
+    (merge_home_troops), then gather_one or gather_library. Runs before hammer every round,
     so hunting never takes their queues. Any other gathering march (the player's own) recall_main
     calls back. 设置's 自动采集 turns this off."""
     recall_main(b)
     if not b.on("gather"):
         return
-    if _radar_waiting:      # radar 攻击 gives commander exp (3 stars), gathering only resources
+    lib = library_first(b)
+    if _radar_waiting and not lib:      # radar 攻击 gives commander exp (3 stars), gathering only resources
         return log("gather: a radar task waits for a march queue, not sending")
-    teams = [t for t in GATHER_TEAMS if time.time() >= _gather_until.get(t[0], 0)]
+    teams = [t for t in GATHER_TEAMS if time.time() >= _gather_until.get(t[0], 0)
+             and (not _radar_waiting or lib and t[0] == library_team(b))]     # an open 资料库 goes before the radar too
     if not teams:
         return
     close_popups(b)         # a window over the world map hides the 行军 label: march_out reads None
     to_world(b)
     for name, x, y, kind, heroes in teams:
-        out = march_out(b)
+        out = march_out(b, data=False)      # the label, not the data: with it hidden march_cells reads [] (as hunt5)
         if out is None:
             log("gather: 行军 label not on screen, not sending")
             break
@@ -1636,11 +2059,11 @@ def gather(b):
         gathering = sum(1 for c in cells if c[3] and c[2] in {ids.get(t) for t in CAPPED_TEAMS})
         if ids.get(name) in {c[2] for c in cells} or out[0] >= out[1]:
             continue
-        if name in CAPPED_TEAMS and gathering >= out[1] - 1:
+        lib = library_open(b) if name == library_team(b) else None
+        if name in CAPPED_TEAMS and gathering >= out[1] - 1 and not lib:
             continue
         merge_home_troops(b)
         before = {c[2] for c in march_cells(b)}
-        lib = name == "food" and library_open(b)
         went = gather_library(b, heroes, lib) if lib else None
         if went is None:        # no 资料库 open, or not reached: the field
             to_world(b)
@@ -1659,23 +2082,28 @@ _march_used = None      # 行军 used at the last read
 _troops_home = True     # a march came home since troops were last merged (also on start: some may have come back)
 
 
-def march_out(b):
-    """(used, total) march queues from the world map's 行军 label; None elsewhere. Fewer out than at the last read
+def march_out(b, data=True):
+    """(used, total) march queues from the world map's 行军 label, else (data) from the player's data; None when
+    neither (data=False: off the world map, as the label tells). Fewer out than at the last read
     means a march came home: its troops wait for merge_home_troops."""
     global _march_used, _troops_home
     v = b.p.call("Runtime.evaluate", expression=MARCH_JS, returnByValue=True)["result"].get("value")
     m = re.match(r"\s*(\d+)\s*/\s*(\d+)", v or "")
-    if not m:
-        return None
-    used = int(m.group(1))
+    if m:
+        used, total = int(m.group(1)), int(m.group(2))
+    else:       # the label is often not up (a window, a map load): the player's data has the same counts
+        d = data and run_js(b, MARCH_DATA_JS)
+        if not d:
+            return None
+        used, total = d
     if _march_used is not None and used < _march_used:
         _troops_home = True
     _march_used = used
-    return used, int(m.group(2))
+    return used, total
 
 
 def merge_home_troops(b):
-    """Before gather or hunt sends a march: when one came home, merge the troops first (车库/船坞/机场 and on the
+    """Before gather sends a march: when one came home, merge the troops first (车库/船坞/机场 and on the
     ground), so they go out a level up. Ends on the world map. True when it merged."""
     global _troops_home
     out = march_out(b)
@@ -1741,14 +2169,13 @@ def march_team(b, names, kind):
     return went
 
 
-HUNT_EVERY = 600            # a fight takes about 4 minutes plus the march
-HUNT_COST = 5               # 体力 a single 攻击 takes
-_hunt_last = 0.0
+HAMMER_EVERY = 600          # a rally of our own takes about 5 minutes to gather and fight
+_hammer_last = 0.0
 HUD_JS = """(() => {
-  // 体力 (world map top bar) and the commander level
+  // 体力 (world map top bar)
   const ls = cc.find('UICanvas').getComponentsInChildren(cc.Label).filter(l => l.node.activeInHierarchy);
-  const e = ls.find(l => l.node.parent.name === 'ProgressEnergy'), lv = ls.find(l => l.node.name === 'LevelText');
-  return [e ? e.string : null, lv ? lv.string : null];
+  const e = ls.find(l => l.node.parent.name === 'ProgressEnergy');
+  return e ? e.string : null;
 })()"""
 LEVEL_JS = """(() => {
   const l = cc.find('UICanvas').getComponentsInChildren(cc.Label).find(l => l.node.activeInHierarchy && l.node.name === 'levelLabel');
@@ -1799,25 +2226,6 @@ def battle_state(b):
     return v
 
 
-def top_lineup(b):
-    """Fill the open NBattleMain with the strongest units, whatever their type. 一键上阵 is not used: it picks by the
-    heroes' unit types and mixes in lower units. A placed unit weaker than the best one in reserve is tapped off (a tap
-    on its cell), then the strongest reserve unit is tapped in until the lineup is full."""
-    for _ in range(20):
-        st = battle_state(b)
-        seen = [u for u in st.get("reserve", []) if u["seen"]]
-        best = max((u["p"] for u in seen), default=0.0)
-        weak = [u for u in st.get("mine", []) if u["p"] < best]
-        if weak:
-            b.click(weak[0]["x"], weak[0]["y"], wait=0.6)
-        elif not st.get("full") and seen:
-            u = max(seen, key=lambda u: u["p"])
-            b.click(u["x"], u["y"], wait=0.6)
-        else:
-            return st
-    return battle_state(b)
-
-
 def weak_lineup(b):
     """Fill the open NBattleMain with the weakest units in reserve, after taking off what is placed: a gathering
     team that leaves 主力's strong units home."""
@@ -1833,6 +2241,15 @@ def weak_lineup(b):
 
 
 LAND, NAVY = 1, 2      # armyID // 10000: 1 陆军, 2 海军, 3 空军; armyID % 1000 is the level
+
+
+def type_ready(b, kind):
+    """The open NBattleMain is full and no unit of kind left in reserve is stronger than the weakest placed: the last
+    march's lineup of kind stands (the player: no need to set it again)."""
+    st = battle_state(b)
+    mine = st.get("mine") or []
+    spare = [u["p"] for u in st.get("reserve", []) if u.get("army", 0) // 10000 == kind]
+    return bool(st.get("full") and mine) and max(spare, default=0) <= min(u["p"] for u in mine)
 
 
 def type_lineup(b, kind):
@@ -1864,145 +2281,46 @@ def clear_lineup(b):
     return tapped
 
 
-def hunt_march(b):
-    """出征 on the open NBattleMain for a hunt, with top_lineup. No march when the game says 毫无胜算 or our total is under 90%
-    of the enemy's (6 top units at 5.66M beat a 5.7M lv37). True when sent, 'weak' when held back, False otherwise."""
-    pick_heroes(b, HUNT_HEROES)       # first: the heroes set how many units the march takes
-    guard_heroes(b)
-    st = top_lineup(b)
-    mine, foe = sum(u["p"] for u in st.get("mine", [])), sum(u["p"] for u in st.get("foe", []))
-    if mine < 0.9 * foe or "毫无胜算" in st.get("tip", ""):
-        log(f"hunt: ours {mine / 1e6:.2f}M vs {foe / 1e6:.2f}M {st.get('tip', '')}, not sent")
-        return "weak"
-    march = find(b, "win", text="出征")
-    went = bool(march) and safe(march) and "NBattleMain" not in press(b, march, wait=2.0)
-    return not march_refused(b) and went
-
-
 AUTO_HUNT_JS = """(() => {
   // 自动打野 (a month-card perk): active while its time lasts, hunting while a queue of it is out. A queue stops for
-  // good when 体力 runs out; 一键出征 in its settings sends it again
+  // good when 体力 runs out
   try { const M = __require('MonthCardController').default.Instance;
-        let D = null; for (const n of ['GameData', 'DataCenter', 'DATA']) { try { const x = __require(n); if (x.DATA) { D = x.DATA; break; } } catch (e) {} }
-        const e = D && D.UserData._energys.find(x => x._type === 1);     // 体力
-        return {active: !!M.autoHuntActive(), hunting: !!M.isAutoHunting(), energy: e ? e._point : 0}; } catch (e) { return null; }
+        return {active: !!M.autoHuntActive(), hunting: !!M.isAutoHunting()}; } catch (e) { return null; }
 })()"""
-AUTO_HUNT_RESTART = 25      # 体力 to send 自动打野 out again with: five attacks
 
 
-def auto_hunt_restart(b, energy):
-    """Send the stopped 自动打野 out again: 搜索 → 自动打野 → 一键出征 of queue 1."""
-    if not open_search(b, "toggle1", "敌军"):
-        return log("hunt: 自动打野 search panel did not open")
-    a = find(b, "win", name="AutoHuntSetting")
-    if not a or "AutoHuntSettingPanel" not in press(b, a, wait=1.8):
-        close_popups(b)
-        return log("hunt: 自动打野 settings did not open")
-    starts = [i for i in buttons(b, "win") if i["name"] == "btn_start" and i["text"].strip() == "一键出征"]
-    if not starts:
-        close_popups(b)
-        return log(f"hunt: 自动打野 has no 一键出征 ({energy} 体力)")
-    press(b, starts[0], wait=2.0)   # one queue is set up; the others are left to the player
-    if "NBattleMain" in wins(b):
-        # 「当前有英雄或士兵不在基地内」: units of the saved queue were merged away; refill it and start from there
-        q, f = find(b, "win", name="quickArmyNode"), find(b, "win", name="button", text="战斗")
-        if q and f:
-            press(b, q, wait=1.0)
-            guard_heroes(b)
-            press(b, f, wait=2.0)
-            log("hunt: 自动打野 queue refilled with 一键上阵")
-    if march_refused(b):
-        log(f"hunt: 自动打野 not sent, no free march queue ({energy} 体力)")
-    else:
-        log(f"hunt: 自动打野 sent again with {energy} 体力")
-    close_popups(b)
-
-
-def hunt(b):
-    """黑暗军团 of the commander's level plus 设置's 打怪比我高几级 (the slider stops at the highest level unlocked), the
-    nearest one the search finds, while 体力 stays above 设置's 打怪保留体力 and a march queue is free: 搜索 → 敌军 → level → 搜索 → 攻击 (5 体力, never 攻击5次) → 出征 with the strongest units (hunt_march), none while the
-    enemy is stronger. Off unless
-    设置's 自动打同级黑暗军团 is on (the user asked for these fights). While the game's 自动打野 lasts none of this runs:
-    its stopped queue is sent out again instead (auto_hunt_restart), whatever that switch says. 战锤 rallies of our
-    own (start_rallies) take what 体力 the 黑暗军团 leave, or all of it with hunting switched off: with 琪琪 a 黑暗空军
-    pays more 联盟币 and 核心建筑设计图 a 体力 than a 战锤 (the player's counts), and 金矿设计图 besides."""
-    import tools
-    global _hunt_last
-    if time.time() - _hunt_last < HUNT_EVERY or time.time() < _march_full_until:
+def hammer(b):
+    """体力 all goes to 战锤 rallies of our own (start_rallies), none to 黑暗军团 (the player: a 战锤 pays far more, 核心建筑设计图
+    over twice as many for the same 体力). While a radar 攻击 task waits for a queue, or in the 联盟机甲 hours, none
+    starts. The game's 自动打野 is no longer sent out again: a queue of it still out is the player's, nothing starts then."""
+    global _hammer_last
+    if time.time() - _hammer_last < HAMMER_EVERY or time.time() < _march_full_until:
         return
     if _radar_waiting:      # a radar 攻击 task gets the next free queue first, as in gather
-        return log("hunt: a radar task waits for a march queue, not sending")
+        return log("hammer: a radar task waits for a march queue, not starting")
     if droid_time(b):       # queues kept free for its rally
-        return log("hunt: 联盟机甲 time, queues kept for its rally")
-    # the game's own 自动打野 spends the same 体力 on the same monsters: while its time lasts the 体力 is its own,
-    # and once 体力 is back a stopped queue is sent out again (the player set it up, whatever 设置 says)
+        return log("hammer: 联盟机甲 time, queues kept for its rally")
+    _hammer_last = time.time()
     auto = b.p.call("Runtime.evaluate", expression=AUTO_HUNT_JS, returnByValue=True)["result"].get("value")
-    if auto and auto["active"]:
-        _hunt_last = time.time()
-        if auto["hunting"]:
-            return log("hunt: 自动打野 is running, skipped")
-        energy = auto["energy"]
-        if energy < AUTO_HUNT_RESTART:
-            return log(f"hunt: 自动打野 stopped, waiting for 体力 ({energy}/{AUTO_HUNT_RESTART})")
-        to_world(b)
-        return auto_hunt_restart(b, energy)
-    if auto is None:
-        log("hunt: 自动打野 state unreadable, hunting anyway")
-    if not b.on("hunt"):
-        if ("战锤" in _rally_used_up or energy_high(b)) and start_rallies(b):
-            _hunt_last = time.time()
-        return
-    _hunt_last = time.time()
-    keep = tools.setting(b, "hunt_keep")
-    to_world(b)
-    merge_home_troops(b)
-    sent = 0
-    for _ in range(3):
-        energy, level = b.p.call("Runtime.evaluate", expression=HUD_JS, returnByValue=True)["result"].get("value") or [None, None]
-        energy, level = int(re.sub(r"\D", "", energy or "") or 0), int(re.sub(r"\D", "", level or "") or 0)
-        if energy < keep + HUNT_COST or not level or march_full(b) is not False:
-            break
-        if hunt_one(b, level + tools.setting(b, "hunt_up")) is not True:
-            break
-        sent += 1
-    log(f"hunt: {sent} attacks sent")
-    close_popups(b)
-    if "战锤" in _rally_used_up or energy_high(b):     # 体力 the 黑暗军团 left (none found, too strong, queues): our own 战锤
-        start_rallies(b)
+    if auto and auto["active"] and auto["hunting"]:
+        return log("hammer: 自动打野 is out, skipped")
+    start_rallies(b)
 
 
 RALLY_COST = 10            # 体力 a 战锤 rally of our own takes
 
 
 def start_rallies(b):
-    """Once today's 战锤 队员奖励次数 are used up (auto_rally), or with 体力 at RECALL_ENERGY of its cap (energy_high),
-    the 体力 the 黑暗军团 leave (hunt) goes to 战锤 rallies of our own: 搜索 → 集结 → 战锤-4000 → 搜索 (the level as the player left it) → 集结 -10 → 琪琪 and one unit
-    (rally_march). One strong unit beats it alone (a 92M unit, a 37.1M lv49). While 体力 stays above 打怪保留体力 plus 10
+    """体力 to 战锤 rallies of our own (hammer): 搜索 → 集结 → 战锤-4000 → 搜索 (the level as the player left it) → 集结 -10 → 琪琪 and one unit
+    (rally_march). One strong unit beats it alone (a 92M unit, a 37.1M lv49). While 体力 covers a rally
     and a queue is free, at most 3. True when one went."""
-    import tools
-    keep = tools.setting(b, "hunt_keep")
     to_world(b)
     sent = 0
     for _ in range(3):
-        energy = b.p.call("Runtime.evaluate", expression=HUD_JS, returnByValue=True)["result"].get("value") or [None]
-        energy = int(re.sub(r"\D", "", energy[0] or "") or 0)
-        if energy < keep + RALLY_COST or march_full(b) is not False:
+        energy = int(re.sub(r"\D", "", run_js(b, HUD_JS) or "") or 0)
+        if energy < RALLY_COST or march_full(b) is not False:
             break
-        if not open_search(b, "toggle3", "集结"):
-            log("rally: search panel did not open")
-            break
-        t = find(b, "win", name="toggleItemMonster", text="战锤-4000")
-        if t:
-            b.click(t["x"], t["y"], wait=0.8)
-        go = find(b, "win", name="btnFix", text="搜索")
-        if not t or not go or "NWorldMapAssemblyEnemyComponent" not in press(b, go, wait=3.5):
-            log("rally: no 战锤 found")
-            break
-        r = next((i for i in buttons(b, "win") if i["name"] == "Btn" and i["text"].startswith("集结")), None)
-        if not r or "NBattleMain" not in press(b, r, wait=2.0):
-            log(f"rally: 集结 did not open the lineup ({tips(b)[:60]})")
-            break
-        if not rally_march(b, own=True):
+        if not start_rally(b):
             break
         sent += 1
         to_world(b)
@@ -2011,40 +2329,64 @@ def start_rallies(b):
     return sent > 0
 
 
-HUNT_TYPES = ("黑暗陆军", "黑暗海军", "黑暗空军")     # the player's order, each one the fallback of the one before
-BUILD_TECH = ("300000", "301000", "302000", "303000")     # 建造等级: 金矿, 兵工厂, 造船厂, 飞机厂
-MERGE_TECHS = ("310000", "311000", "312000", "313000")    # 合成等级上限, the same four
+def start_rally(b):
+    """One 战锤 rally of our own from the world map: 搜索 → 集结 → 战锤-4000 → 搜索 (the level as the player left it)
+    → 集结 -10 → 琪琪 and one unit (rally_march). True when it went."""
+    if not open_search(b, "toggle3", "集结"):
+        log("rally: search panel did not open")
+        return False
+    t = find(b, "win", name="toggleItemMonster", text="战锤-4000")
+    if t:
+        b.click(t["x"], t["y"], wait=0.8)
+    go = find(b, "win", name="btnFix", text="搜索")
+    if not t or not go or "NWorldMapAssemblyEnemyComponent" not in press(b, go, wait=3.5):
+        log("rally: no 战锤 found")
+        close_popups(b)
+        return False
+    r = next((i for i in buttons(b, "win") if i["name"] == "Btn" and i["text"].startswith("集结")), None)
+    if not r or "NBattleMain" not in press(b, r, wait=2.0):
+        log(f"rally: 集结 did not open the lineup ({tips(b)[:60]})")
+        close_popups(b)
+        return False
+    return rally_march(b, own=True)
 
 
-GOLD_PLAN_JS = """(() => {
-  // 金矿设计图 (300001) in the bag and what 金矿建造 (science group 300000) asks for its next level: [have, need].
-  // The row and its cost as the game's own check reads them: the player's techs are in science_v1, not science, and
-  // item_id/item_amount (or their _world pair) list several items as 'id|id' and 'n|n'
-  const r = __require('ScienceController').default.GetNextScienceDataByGroupId(300000);
-  const ids = r ? String(r.item_id_world || r.item_id).split('|') : [], n = r ? String(r.item_amount_world || r.item_amount).split('|') : [];
-  const i = ids.indexOf('300001');
-  return i < 0 ? null : [__require('DataCenter').DATA.UserData.getItemAmount(300001), Number(n[i])];
-})()"""
+def rally5(b):
+    """连续战锤, a page job until its 停止 (the player): a 战锤 rally of our own (start_rally) whenever a march queue
+    is free, 体力 as 连续打野 gets it (bag items, else diamonds up to HUNT5_BUY_MAX); the 金矿 collected
+    every HUNT5_COLLECT. Nothing else runs meanwhile. Ends when 体力 cannot be had or HUNT5_FAILS rallies in a row
+    did not go."""
+    sent, fails, collected, note = 0, 0, 0.0, None
+    while True:
+        if time.time() - collected > HUNT5_COLLECT:
+            collect(b)
+            collected = time.time()
+        to_world(b)
+        out = march_out(b)
+        if out is None or out[0] >= out[1]:
+            idle(b, HUNT5_LOOK)
+            continue
+        e = energy(b)
+        if not e or e[0] < RALLY_COST:
+            if not refill_energy(b, RALLY_COST):
+                note = "体力用完"
+                break
+            continue
+        if start_rally(b):
+            sent, fails = sent + 1, 0
+            log(f"rally5: 战锤 rally started ({sent})")
+        else:
+            fails += 1
+            if fails >= HUNT5_FAILS:
+                note = "连续发起失败"
+                break
+        idle(b, HUNT5_LOOK)
+    log(f"rally5: stopped, {note}, {sent} sent")
+    close_popups(b)
+    return f"{note}，发起{sent}次"
 
 
-def hunt_types(b):
-    """The player's rule, by the drops: while the bag holds fewer 金矿设计图 than 金矿建造's next level takes, 黑暗空军
-    first (金矿 comes first). Else while any 单位等级 tech (陆、海、空) is under 作战指挥所's level, 黑暗陆军 first
-    (its 单位升级图纸 raise the units' 合成等级). Once all three stand at it, the lower of the other two rows of the
-    指挥所 goes first: 黑暗空军 (设计图) for 建造等级, 黑暗海军 (金矿升级图纸 and the factories' 升级图纸) for
-    合成等级上限; a tie or a row not read yet goes to 黑暗海军. Every kind is the fallback of the one before."""
-    gold = b.p.call("Runtime.evaluate", expression=GOLD_PLAN_JS, returnByValue=True)["result"].get("value")
-    if gold and gold[0] < gold[1]:      # 金矿 first (the player): 黑暗空军 drops its 设计图
-        return ("黑暗空军", "黑暗海军", "黑暗陆军")
-    lv = [unit_tech.get(k) for k in BAG_PICK]
-    core = unit_tech.get(HQ_CORE)
-    if not (core and all(v is not None and v >= core for v in lv)):
-        return HUNT_TYPES
-    build = [unit_tech[k] for k in BUILD_TECH if k in unit_tech]
-    merge = [unit_tech[k] for k in MERGE_TECHS if k in unit_tech]
-    if build and merge and min(build) < min(merge):
-        return ("黑暗空军", "黑暗海军", "黑暗陆军")
-    return ("黑暗海军", "黑暗陆军", "黑暗空军")
+HUNT_TYPES = ("黑暗陆军", "黑暗海军", "黑暗空军")     # the 连续打野 jobs, one per kind
 
 
 def hunt_search(b, level, kind):
@@ -2084,36 +2426,9 @@ def open_hunt_search(b, kind, tag):
     return True
 
 
-def hunt_one(b, level):
-    """One attack on the nearest 黑暗军团 of level, from the world map. True when the march went, "weak" when
-    hunt_march held it back, False otherwise."""
-    for kind in hunt_types(b):
-        if not open_hunt_search(b, kind, "hunt"):
-            return False
-        if hunt_search(b, level, kind):
-            break
-    else:
-        return False
-    attack = find(b, "win", name="Btn", text="攻击 -5")
-    if not attack or not safe(attack):
-        log("hunt: no single 攻击")
-        close_popups(b)
-        return False
-    press(b, attack, wait=2.0)
-    if march_refused(b) or "NBattleMain" not in wins(b):
-        close_popups(b)
-        return False
-    went = hunt_march(b)
-    if went != "weak":
-        log(f"hunt: lv{level} {kind} {'attack sent' if went else 'not sent'}")
-    if went is not True:
-        close_popups(b)
-    return went
-
-
-
 HUNT5_COST = 15             # 体力 of 攻击5次 with 琪琪 (-2 a fight): the button reads 25 without her
 HUNT5_COLLECT = 600         # seconds between two 金矿 collections while the mode runs
+HUNT5_BUY_MAX = 200         # diamonds at most for one 50 体力 buy (the price rises with each buy of the day)
 HUNT5_LOOK = 15             # seconds between two looks at the march list
 HUNT5_BLIND = 3             # looks in a row without the list before the mode goes to the world map itself
 HUNT5_FAILS = 3             # sends in a row that did not go before the mode stops
@@ -2150,9 +2465,9 @@ def energy_panel(b):
     return b.p.call("Runtime.evaluate", expression=ENERGY_PANEL_JS, returnByValue=True)["result"].get("value")
 
 
-def refill_energy(b, need, price_max):
+def refill_energy(b, need):
     """体力 up to need from the 恢复体力 panel (the 体力 bar's +): bag items first, one at a time; with none, 50 体力 for
-    diamonds while the price is at most price_max (50, 200, 500, 500, then 1000 a buy, from 0 each day), counted in
+    diamonds while the price is at most HUNT5_BUY_MAX (50, 200, 500, 500, then 1000 a buy, from 0 each day), counted in
     b.spent for watch_diamonds. True when 体力 reached need."""
     close_popups(b)
     to_world(b)
@@ -2177,7 +2492,7 @@ def refill_energy(b, need, price_max):
             if v["use"]:
                 b.click(*v["use"], wait=2.0)
             log(f"hunt5: used 体力 item {item} ({n} in the bag)")
-        elif v["price"] <= price_max and v["gems"] >= v["price"] and v["sell"]:
+        elif v["price"] <= HUNT5_BUY_MAX and v["gems"] >= v["price"] and v["sell"]:
             b.click(*v["sell"], wait=0.8)
             v = energy_panel(b) or v
             if not v["buy"]:
@@ -2191,7 +2506,7 @@ def refill_energy(b, need, price_max):
                 b.spent += v["price"]
             log(f"hunt5: bought 50 体力 for {v['price']} 钻石, 体力 {before} -> {after}")
         else:
-            log(f"hunt5: no 体力 item, next 50 体力 costs {v['price']} 钻石 (max {price_max}, have {v['gems']})")
+            log(f"hunt5: no 体力 item, next 50 体力 costs {v['price']} 钻石 (max {HUNT5_BUY_MAX}, have {v['gems']})")
             break
         if (energy_panel(b) or {}).get("energy", [before])[0] <= before:
             log("hunt5: 体力 did not rise")
@@ -2217,13 +2532,14 @@ def hunt5_one(b, kind):
     if march_refused(b) or "NBattleMain" not in wins(b):
         close_popups(b)
         return False
-    if len(pick_heroes(b, HUNT_HEROES)) < len(HUNT_HEROES):     # 主力 still out (a march of the player's too)
-        log(f"hunt5: {'/'.join(HUNT_HEROES)} not home, waiting")
-        clear_lineup(b)
-        close_popups(b)
-        return "away"
-    guard_heroes(b)
-    if not type_lineup(b, LAND):
+    if not heroes_ready(b, HUNT_HEROES):
+        if len(pick_heroes(b, HUNT_HEROES)) < len(HUNT_HEROES):     # 主力 still out (a march of the player's too)
+            log(f"hunt5: {'/'.join(HUNT_HEROES)} not home, waiting")
+            clear_lineup(b)
+            close_popups(b)
+            return "away"
+        guard_heroes(b)
+    if not type_ready(b, LAND) and not type_lineup(b, LAND):
         log("hunt5: no 陆军 units home")
         clear_lineup(b)
         close_popups(b)
@@ -2244,11 +2560,9 @@ def hunt5_one(b, kind):
 def hunt5(b, kind):
     """打野模式, a page job until its 停止: 攻击5次 on kind (黑暗陆军, 黑暗海军, 黑暗空军) at its highest level with 主力 and
     tanks, the next one only once the mode's last hunt march is home and a queue is free (主力 out on a march of the
-    player's: hunt5_one reads "away"); 体力 from bag items, else bought with diamonds up to 设置's price;
+    player's: hunt5_one reads "away"); 体力 from bag items, else bought with diamonds up to HUNT5_BUY_MAX;
     the 金矿 collected every HUNT5_COLLECT. Nothing else runs meanwhile. Ends when 体力 cannot be had, the enemy is
     too strong, or HUNT5_FAILS sends in a row did not go."""
-    import tools
-    price_max = tools.setting(b, "hunt5_buy_max")
     sent, fails, blind, collected, note = 0, 0, 0, 0.0, None
     hunt_id = ""        # marchId of the mode's hunt out; "" while not known (on start, or not read after a send)
     while True:
@@ -2257,7 +2571,7 @@ def hunt5(b, kind):
             to_world(b)
             collected = time.time()
         # read the march list as it is: a window the player opened over the world map stays open
-        cells, out = march_cells(b), march_out(b)
+        cells, out = march_cells(b), march_out(b, data=False)   # None: not on the world map
         if out is None or out[0] and not cells:     # not on the world map, or the list hidden: no send, no buy
             blind += 1
             if blind >= HUNT5_BLIND:
@@ -2279,7 +2593,7 @@ def hunt5(b, kind):
             continue
         e = energy(b)
         if not e or e[0] < HUNT5_COST:
-            if not refill_energy(b, HUNT5_COST, price_max):
+            if not refill_energy(b, HUNT5_COST):
                 note = "体力用完"
                 break
             continue
@@ -2326,6 +2640,167 @@ DAILY_ROW_JS = r"""((title) => {
   let n = l && l.node; while (n && !/^\d+$/.test(n.name)) n = n.parent;
   return n ? n.name : null;
 })(%s)"""
+
+
+DEEP_SEA_EVERY = 1800
+_deep_sea_last = 0.0
+DEEP_SEA_JS = """(() => {
+  // 深海寻宝 (超值活动): its end and its 探测器 slots (s: 0 free, 1 out or done; et: when the one out is done), from
+  // the activity data, so the panel opens only when a slot wants a press
+  try { const A = __require('ActivityController').ActivityController.Instance.getActivityByActivityUIType('ActivityDeepSeaTreasure');
+        const a = Array.isArray(A) ? A[0] : A, now = __require('DataCenter').DATA.ServerTime;
+        return a ? {end: a.endtime, now, slots: ((a.extra || {}).slots || []).map(x => ({s: x.s, et: x.et}))} : null; } catch (e) { return null; }
+})()"""
+DEEP_SEA_HELD_JS = """(() => {
+  // 深海1级、2级、3级（新）、传奇宝箱 held (3级 counts the old 3级 too)
+  const U = __require('DataCenter').DATA.UserData, n = i => U.getItemAmount(i) || 0;
+  return [n(2008071), n(2008072), n(2008073) + n(2008077), n(2008074)];
+})()"""
+DEEP_SEA_BAR_JS = """(() => {
+  // 常规活动's calendar: the screen point of the 深海寻宝 bar (its label's middle), null when not listed
+  const p = cc.find('UICanvas/PopLayer'); let hit = null;
+  const f = n => { if (hit || !n.activeInHierarchy) return; const l = n.getComponent(cc.Label); if (l && l.string === '深海寻宝') hit = n; else n.children.forEach(f); };
+  f(p);
+  if (!hit) return null;
+  const r = cc.game.canvas.getBoundingClientRect(), d = cc.view.getDesignResolutionSize(), cam = cc.Camera.findCamera(hit),
+        cw = cam.node.convertToWorldSpaceAR(cc.v2(0, 0)), w = hit.convertToWorldSpaceAR(cc.v2(0, 0)), k = cam.zoomRatio * r.height / d.height;
+  return [Math.round(r.left + r.width / 2 + (w.x - cw.x) * k), Math.round(r.top + r.height / 2 - (w.y - cw.y) * k)];
+})()"""
+
+
+HANDLER_BTN_JS = """((cls, handler) => {
+  // the screen point of the active button whose click handler is handler, inside the active component cls; null if none
+  const C = cc.js._registeredClassNames[cls];
+  const c = C && cc.director.getScene().getComponentsInChildren(C).find(x => x.node.activeInHierarchy);
+  const btn = c && c.node.getComponentsInChildren(cc.Button).find(x => x.node.activeInHierarchy && x.interactable &&
+    (x.clickEvents || []).some(e => e.handler === handler));
+  if (!btn) return null;
+  const r = cc.game.canvas.getBoundingClientRect(), d = cc.view.getDesignResolutionSize(), cam = cc.Camera.findCamera(btn.node),
+        cw = cam.node.convertToWorldSpaceAR(cc.v2(0, 0)), w = btn.node.convertToWorldSpaceAR(cc.v2(0, 0)), k = cam.zoomRatio * r.height / d.height;
+  return [Math.round(r.left + r.width / 2 + (w.x - cw.x) * k), Math.round(r.top + r.height / 2 - (w.y - cw.y) * k)];
+})"""
+DEEP_BOX_JS = """(() => {
+  // 我的宝箱's cells: the box (item level 1-4), how many are held, and the screen points of its 开启 (onOpenClick) and
+  // 合成 (onMargeClick) buttons when they are inside the list's view
+  const C = cc.js._registeredClassNames['ActivityDeepSeaTreasureItem'], U = __require('DataCenter').DATA.UserData;
+  const T = __require('TableManager').TABLE, N = __require('TableName').TableName;
+  const r = cc.game.canvas.getBoundingClientRect(), d = cc.view.getDesignResolutionSize();
+  const at = n => { const cam = cc.Camera.findCamera(n), cw = cam.node.convertToWorldSpaceAR(cc.v2(0, 0)), w = n.convertToWorldSpaceAR(cc.v2(0, 0)),
+                          k = cam.zoomRatio * r.height / d.height;
+                    return [Math.round(r.left + r.width / 2 + (w.x - cw.x) * k), Math.round(r.top + r.height / 2 - (w.y - cw.y) * k)]; };
+  return cc.director.getScene().getComponentsInChildren(C).filter(c => c.node.activeInHierarchy && c._itemId).map(c => {
+    const sv = c.node.parent && cc.director.getScene().getComponentsInChildren(cc.ScrollView).find(v => c.node.isChildOf(v.content));
+    const box = sv && sv.content.parent.getBoundingBoxToWorld();
+    const btn = h => { const x = c.node.getComponentsInChildren(cc.Button).find(x => x.node.activeInHierarchy &&
+      (x.clickEvents || []).some(e => e.handler === h)); if (!x || box && !box.contains(x.node.convertToWorldSpaceAR(cc.v2(0, 0)))) return null;
+      const p = at(x.node); return p[1] < r.bottom - 10 ? p : null; };   // the panel runs past the window's bottom
+    return {item: c._itemId, level: Number((T.getTableDataById(N.ITEM, String(c._itemId)) || {}).level || 0),
+            n: U.getItemAmount(c._itemId), open: btn('onOpenClick'), merge: btn('onMargeClick')};
+  });
+})()"""
+DEEP_BOX_SCROLL_JS = """(() => {
+  const C = cc.js._registeredClassNames['ActivityDeepSeaTreasureItem'];
+  const it = cc.director.getScene().getComponentsInChildren(C).find(c => c.node.activeInHierarchy);
+  const sv = it && cc.director.getScene().getComponentsInChildren(cc.ScrollView).find(v => it.node.isChildOf(v.content));
+  if (sv) sv.END(0.3);
+  return !!sv;
+})()"""
+DEEP_MERGE = 3          # boxes of a level one 合成 takes (the activity's type_para5)
+
+
+def deep_sea_boxes(b, ended):
+    """On the open 我的宝箱 tab: 合成 the 1级 and 2级 boxes three at a time (2级 into a 3级 or 传奇), 开启 every 3级 and
+    传奇 (they merge no further), and once the activity has ended (ended: its 1-day claim time) 开启 what is left too
+    (the player: merge all the way). One merge a press, the panel's slider left at 1."""
+    done = []
+    for _ in range(40):
+        run_js(b, DEEP_BOX_SCROLL_JS.replace("END", "scrollToTop"))
+        time.sleep(0.8)
+        cells = run_js(b, DEEP_BOX_JS) or []
+        top_work = any(c["level"] < 3 and c["n"] >= DEEP_MERGE for c in cells)
+        if not top_work and any(c["n"] and c["open"] is None and (c["level"] >= 3 or ended) for c in cells):
+            run_js(b, DEEP_BOX_SCROLL_JS.replace("END", "scrollToBottom"))     # the 3级 and 传奇 row: below the window
+            time.sleep(0.8)
+            cells = run_js(b, DEEP_BOX_JS) or []
+        merge = next((c for c in cells if c["level"] < 3 and c["n"] >= DEEP_MERGE and c["merge"]), None)
+        opens = next((c for c in cells if c["n"] > 0 and c["open"] and (c["level"] >= 3 or ended and not merge)), None)
+        if merge:
+            b.click(*merge["merge"], wait=1.5)
+            go = run_js(b, f"{HANDLER_BTN_JS}('ActivityDeepSeaTreasureMargePanel', 'onMargeClick')")
+            if not go:
+                break
+            b.click(*go, wait=2.0)
+            done.append(f"合成{merge['level']}级")
+        elif opens:
+            b.click(*opens["open"], wait=1.5)
+            go = run_js(b, f"{HANDLER_BTN_JS}('ActivityDeepSeaOpenTreasurePanel', 'onOpenAllClick')") or \
+                run_js(b, f"{HANDLER_BTN_JS}('ActivityDeepSeaOpenTreasurePanel', 'onOpenOneClick')")
+            if not go:
+                break
+            b.click(*go, wait=2.0)
+            done.append(f"开启{opens['level']}级")
+        else:
+            break
+        close_popups_until(b, "prefabActivityNew")
+        t = find(b, "win", name="toggle", text="我的宝箱")
+        if t:
+            b.click(t["x"], t["y"], wait=1.5)
+        if run_js(b, DEEP_BOX_JS) == cells:      # nothing changed: stop rather than press again
+            break
+    return done
+
+
+def deep_sea(b):
+    """深海寻宝 (常规活动 → 超值活动): keep the free 探测器 busy: a done one is claimed, a free one sent (探测, 6 hours, a
+    深海1级 or 2级宝箱). Opened only when the activity data says a slot is free or done. 增加探测器 (diamonds) and the
+    speed-up items are never pressed; the boxes are kept for merging (BAG_OPEN leaves them)."""
+    global _deep_sea_last
+    if time.time() - _deep_sea_last < DEEP_SEA_EVERY:
+        return
+    v = run_js(b, DEEP_SEA_JS)
+    if not v or v["now"] >= v["end"] + 86400:
+        return
+    ended = v["now"] >= v["end"]
+    boxes = run_js(b, DEEP_SEA_HELD_JS) or [0, 0, 0, 0]
+    slot = not ended and any(x["s"] == 0 or x["s"] == 1 and 0 < x["et"] <= v["now"] for x in v["slots"])
+    if not slot and not (boxes[0] >= DEEP_MERGE or boxes[1] >= DEEP_MERGE or boxes[2] or boxes[3] or ended and any(boxes)):
+        return          # data only, read every round: a slot done is claimed at the next round, not up to 30 min late
+    _deep_sea_last = time.time()
+    close_popups(b)
+    i = find(b, "hud", name="IconActivityRegular")
+    if not i or "prefabActivityNew" not in press(b, i, wait=2.5):
+        return log("deep sea: 常规活动 did not open")
+    close_popups_until(b, "prefabActivityNew")      # it may reopen with the last activity's calendar card up
+    bar = run_js(b, DEEP_SEA_BAR_JS)
+    # the panel opens on the tab it was left on (联盟对决, 拯救难民...): the calendar with 深海寻宝 may be another one
+    for t in [] if bar else [x for x in buttons(b, "win") if x.get("checked") is False and "toggleContainer/" in x["path"]]:
+        b.click(t["x"], t["y"], wait=2.0)
+        bar = run_js(b, DEEP_SEA_BAR_JS)
+        if bar:
+            break
+    if bar:
+        b.click(*bar, wait=2.0)
+    go = find(b, "win", name="getBtn", text="前往")
+    if not bar or not go:
+        close_popups(b)
+        return log("deep sea: 深海寻宝 not in the calendar")
+    press(b, go, wait=3.0)
+    pressed = []
+    for _ in range(4 if slot else 0):
+        btn = next((x for x in buttons(b, "win") if x["name"] == "button" and x["text"].strip() in ("探测", "领取") and safe(x)), None)
+        if not btn:
+            break
+        after = press(b, btn, wait=2.0)
+        pressed.append(btn["text"].strip())
+        if after[-1:] != ["prefabActivityNew"]:       # a reward popup, or anything that asks: closed, never confirmed
+            close_popups_until(b, "prefabActivityNew")
+    t = find(b, "win", name="toggle", text="我的宝箱")
+    if t:
+        b.click(t["x"], t["y"], wait=1.5)
+        pressed += deep_sea_boxes(b, ended)
+    w = run_js(b, DEEP_SEA_JS)
+    log(f"deep sea: pressed {pressed}, slots now {w and w['slots']}, boxes {run_js(b, DEEP_SEA_HELD_JS)}")
+    close_popups(b)
 
 
 def truck(b):
@@ -2521,13 +2996,16 @@ def treasure_shop(b):
 
 TRUCK_SEND_JS = """(() => {
   // the open TruckSendPanel: its truck's quality and the free 刷新 left today
-  const n = cc.find('UICanvas/PopLayer/UIFrameNone/CONTENT/TruckSendPanel');
-  const c = n && n.activeInHierarchy && n.getComponent('TruckSendPanel');
-  return c && c._info ? {quality: c._quality, free: c._info.refreshFreeNumLeft || 0} : null;
+  // found by its component, wherever the panel sits (a fixed path read null: no 刷新 ever ran)
+  const C = cc.js._registeredClassNames['TruckSendPanel'];
+  const c = C && cc.director.getScene().getComponentsInChildren(C).find(x => x.node.activeInHierarchy);
+  const U = __require('DataCenter').DATA.UserData;
+  return c && c._info ? {quality: c._quality, free: c._info.refreshFreeNumLeft || 0, tickets: U.getItemAmount(63001001) || 0} : null;
 })()"""
 
 
 TRUCK_TOP = 5       # orange, the best truck grade (escort_truck.grade)
+TRUCK_TICKET_TRIES = 6     # 刷新券 (63001001) presses a truck after the free ones: escort_truck_refresh's 6th is orange
 
 
 def truck_send(b, slot):
@@ -2546,6 +3024,21 @@ def truck_send(b, slot):
         press(b, r, wait=1.5)
         w = st()
         log(f"truck: free 刷新, quality {v['quality']} -> {w and w['quality']}, free left {w and w['free']}")
+        v = w
+    # then 刷新券 till orange (the player): only while the panel reads tickets held, so a press never costs diamonds;
+    # a box the press brings up is closed, never confirmed
+    for _ in range(TRUCK_TICKET_TRIES):
+        r = find(b, "win", name="btnRefresh")
+        if not v or v["quality"] >= TRUCK_TOP or v["free"] > 0 or v["tickets"] <= 0 or not r:
+            break
+        if press(b, r, wait=1.5)[-1:] != ["TruckSendPanel"]:
+            log(f"truck: 刷新 asked something, closed ({tips(b)[:60]})")
+            close_popups_until(b, "TruckSendPanel")
+            break
+        w = st()
+        if not w or w["tickets"] >= v["tickets"]:       # no ticket spent: not a ticket refresh
+            break
+        log(f"truck: 刷新券, quality {v['quality']} -> {w['quality']}, tickets left {w['tickets']}")
         v = w
     send = find(b, "win", name="btnSend", text="运送")
     after = press(b, send, wait=2.5) if send else []
@@ -2678,31 +3171,6 @@ def adventure(b):
     close_popups(b)
 
 
-RTS_EVERY = 1800
-RTS_KEEP = 30               # energy left for radar tasks and 黑暗军团
-RTS_COST = 5
-RTS_RUNS = 10               # most runs in one go
-RTS_SECONDS = 60 * (RTS_RUNS + 1)     # step budget for rts_farm: a run, with its panel and result, takes about 50 s
-_rts_last = 0.0
-RTS_FLAGS_JS = """(() => {
-  // the stage flags of 精英挑战, bottom to top; the current stage carries StageInfoNode, the one before it is the
-  // highest stage already cleared
-  const sv = cc.find('UICanvas/PopLayer').getComponentsInChildren(cc.ScrollView).find(s => s.node.activeInHierarchy
-    && /RTSMapPanel/.test(s.node.parent.name + s.node.parent.parent.name + (s.node.parent.parent.parent || {}).name));
-  if (!sv) return null;
-  const r = cc.game.canvas.getBoundingClientRect(), d = cc.view.getDesignResolutionSize();
-  const energy = cc.find('UICanvas/PopLayer').getComponentsInChildren(cc.Label)
-    .find(l => l.node.activeInHierarchy && /ProgressEnergy/.test(l.node.parent.name + l.node.parent.parent.name));
-  return JSON.stringify({energy: energy ? parseInt(energy.string) : null,
-    flags: sv.content.children.filter(n => n.active && /^flag\\d+$/.test(n.name)).map(n => {
-      const cam = cc.Camera.findCamera(n), cw = cam.node.convertToWorldSpaceAR(cc.v2(0, 0));
-      const w = n.convertToWorldSpaceAR(cc.v2(0, 0)), k = cam.zoomRatio * r.height / d.height;
-      return {name: n.name, current: !!n.getChildByName('StageInfoNode') && n.getChildByName('StageInfoNode').active,
-              x: Math.round(r.left + r.width / 2 + (w.x - cw.x) * k), y: Math.round(r.top + r.height / 2 - (w.y - cw.y) * k)};
-    })});
-})()"""
-
-
 def scene_name(b):
     return b.p.call("Runtime.evaluate", expression="cc.director.getScene().name", returnByValue=True)["result"].get("value")
 
@@ -2740,52 +3208,6 @@ def rts_run(b):
     return time.time() - t0, result
 
 
-def rts_play(b, which="prev", keep=0):
-    """Play one 精英挑战 stage (the hovercraft by the HQ), 5 energy: which="latest" the current stage, "prev" the
-    highest one already cleared. Not started when energy would drop under keep. Returns the energy before the run,
-    or None when nothing ran."""
-    get = lambda: find(b, "map", path="BtnRTS_NEW")
-    if not get() or not pan_to(b, get):
-        return log("rts: entrance not on the map")
-    if "RTSMapPanel" not in press(b, get(), wait=3.0):
-        close_popups(b)
-        return None
-    v = b.p.call("Runtime.evaluate", expression=RTS_FLAGS_JS, returnByValue=True)["result"].get("value")
-    info = json.loads(v) if v else {}
-    flags, energy = info.get("flags", []), info.get("energy")
-    cur = next((i for i, f in enumerate(flags) if f["current"]), None)
-    pick = cur if which == "latest" else (cur - 1 if cur else None)
-    if energy is None or energy < keep + RTS_COST or pick is None or pick < 0:
-        log(f"rts: energy {energy}, current flag {cur}, {which} not played")
-        close_popups(b)
-        return None
-    f = flags[pick]
-    b.click(f["x"], f["y"] - 50, wait=4.0)             # the stage badge sits above its flag point
-    if scene_name(b) != "RTSGame3D":
-        log(f"rts: {f['name']} did not start")
-        close_popups(b)
-        return None
-    took, result = rts_run(b)
-    log(f"rts: {which} {f['name']} played in {took:.0f}s ({result or 'no result panel'}), energy was {energy}")
-    close_popups(b)
-    return energy
-
-
-def rts_farm(b):
-    """Energy beyond RTS_KEEP goes into replaying the highest cleared stage; the current one can be lost. Skipped
-    while 自动刷精英挑战上一关 is off in the page's 设置 (the menu's 上一关/最新关 run either way)."""
-    global _rts_last
-    if not b.on("rts"):
-        return
-    if time.time() - _rts_last < RTS_EVERY:
-        return
-    _rts_last = time.time()
-    runs = 0
-    while runs < RTS_RUNS and rts_play(b, "prev", keep=RTS_KEEP) is not None:
-        runs += 1
-    log(f"rts: {runs} runs")
-
-
 HERO_EVERY = 3600
 _hero_last = 0.0
 
@@ -2800,8 +3222,12 @@ def hero_upstar(b):
     h = find(b, "hud", name="btnHero")
     if not h or "HeroListPopup2023" not in press(b, h, wait=1.0):
         return log("hero upstar: hero list did not open")
-    ready = tips(b).count("可升星")
-    cells = [i for i in buttons(b, "win") if i["path"].endswith("HeroItem2026/frameBg")][:ready]
+    for _ in range(10):     # the list fills a moment after the window opens: read too early, it held no hero
+        cells = [i for i in buttons(b, "win") if i["path"].endswith("HeroItem2026/frameBg")]
+        if cells:
+            break
+        time.sleep(0.5)
+    cells = cells[:tips(b).count("可升星")]
     stars = 0
     for c in cells:
         b.click(c["x"], c["y"], wait=1.5)
@@ -2905,11 +3331,13 @@ def close_popups_until(b, name):
 # bag items opened whenever the bag is: chests, diamond and food packs, recruit tickets. Not items that place something
 # (加油站, 空投支援 put a building or troops on the base), move the city or need a target. 金币砰砰宝箱 only with
 # 设置's 开金币砰砰宝箱 or while building or training is short of gold (bag_wanted): it gives more at a higher commander
-# level. 自选 chests other than 科技道具自选箱 (BAG_PICK) wait for the player: 自选兵种宝箱's choice window hung the step
-BAG_OPEN = re.compile(r"^科技道具自选箱$|^(?!.*自选)(.*(箱|招募券|抽卡券)$|.*抽奖|(钻石|粮食|石油)\d+K?$|雷达任务$)")
+# level. 自选 chests other than 科技道具自选箱 (BAG_PICK) and 技能自选箱 (SKILL_PICK) wait for the player: 自选兵种宝箱's choice window hung the step
+BAG_OPEN = re.compile(r"^科技道具自选箱$|技能自选箱$|^(?!.*自选)(?!深海)(?!.*海藏箱)(.*(箱|招募券|抽卡券)$|.*抽奖|(钻石|粮食|石油)\d+K?$|雷达任务$)")
 # 科技道具自选箱 asks which of four chests: the unit whose 作战指挥所 tech (单位等级) is lowest, as hq_tech last read
 # it. Ties go to the first; with no reading yet (no unit_tech.json) the box waits for hq_tech
 BAG_PICK = {"320000": "陆军科技宝箱", "321000": "海军科技宝箱", "322000": "空军科技宝箱"}
+# 技能自选箱 (e.g. 3级稀有技能自选箱): the first of these its rows offer (the player: 出征上限, then the land army's)
+SKILL_PICK = ("出征上限", "陆军攻击", "陆军增伤")
 COIN_BOX = "金币砰砰宝箱"
 
 
@@ -2921,7 +3349,7 @@ try:
 except (OSError, ValueError):
     unit_tech = {}
 PICK_JS = """(() => { const p = cc.find('UICanvas').getComponentInChildren('ItemSelectRewardPanel');
-  const l = p && p.node.getComponentsInChildren(cc.Label).find(l => l.string === '%s' && l.node.activeInHierarchy);
+  const l = p && p.node.getComponentsInChildren(cc.Label).find(l => l.string.includes('%s') && l.node.activeInHierarchy);
   for (let n = l && l.node; n && n.parent; n = n.parent) if (n.parent.name === 'content') return n.name;
   return null; })()"""
 PICK_OPEN_JS = """(() => { const p = cc.find('UICanvas').getComponentInChildren('ItemSelectRewardPanel');
@@ -2985,12 +3413,16 @@ def recruit_with_tickets(b, n):
     return pulls
 
 
-def pick_reward(b):
-    """In a 科技道具自选箱's choice window: the lowest unit's chest (BAG_PICK), then 确定."""
-    if not unit_tech:
+def pick_reward(b, box=""):
+    """In a 自选 chest's choice window: for a 技能自选箱 the first SKILL_PICK row, else (科技道具自选箱) the lowest
+    unit's chest (BAG_PICK); then 确定."""
+    row_of = lambda name: b.p.call("Runtime.evaluate", expression=PICK_JS % name, returnByValue=True)["result"].get("value")
+    if "技能自选箱" in box:
+        row_name = next((r for r in map(row_of, SKILL_PICK) if r is not None), None)
+    elif unit_tech:
+        row_name = row_of(BAG_PICK[min(BAG_PICK, key=lambda k: unit_tech.get(k, 999))])
+    else:
         return False
-    pick = BAG_PICK[min(BAG_PICK, key=lambda k: unit_tech.get(k, 999))]
-    row_name = b.p.call("Runtime.evaluate", expression=PICK_JS % pick, returnByValue=True)["result"].get("value")
     row = next((i for i in buttons(b, "win") if row_name is not None
                 and i["path"].endswith(f"content/{row_name}/desnode/btn")), None)
     if not row:
@@ -3127,7 +3559,7 @@ def use_bag_items(b, coins=False):
             continue
         if wins(b)[-1:] == ["UIFrameDialog2"] and b.p.call("Runtime.evaluate", expression=PICK_OPEN_JS,
                                                            returnByValue=True)["result"].get("value"):
-            if not pick_reward(b):
+            if not pick_reward(b, found):
                 close_popups_until(b, "BagPanel")
                 done.add(found)
                 continue
@@ -3180,13 +3612,24 @@ def bag_merge(b):
     """The open BagPanel tab's 一键合成: it shows every 3-into-1 the tab's items allow (WareHouseMergePanel), then 合成.
     Free; True when it ran. Only items with a red dot or 3+ (the label starts with the count: '3 4级') are tapped:
     a tab with neither has nothing to merge."""
+    import tools
     one = None
     many = lambda i: int((re.match(r"\s*(\d+)", i["text"]) or [0, "0"])[1]) >= 3
-    for item in [i for i in buttons(b, "win") if i["name"] == "PropItem" and (i["red"] or many(i))]:
-        b.click(item["x"], item["y"], wait=0.5)
-        one = find(b, "win", name="composeAllBtn")
-        if one:
+    # the list builds only the rows in view: 技能仓库 starts with a page of 专属 books held once or twice, the 3+
+    # further down, so the list is dragged up till one shows
+    for _ in range(8):
+        items = [i for i in buttons(b, "win") if i["name"] == "PropItem"]
+        for item in [i for i in items if i["red"] or many(i)]:
+            b.click(item["x"], item["y"], wait=0.5)
+            one = find(b, "win", name="composeAllBtn")
+            if one:
+                break
+        if one or not items:
             break
+        x = sorted(i["x"] for i in items)[len(items) // 2]
+        top, low = min(i["y"] for i in items), max(i["y"] for i in items)
+        tools.drag(b, (x, low), (x, top))
+        time.sleep(1.2)
     if not one or "WareHouseMergePanel" not in press(b, one, wait=1.0):
         return False
     go = find(b, "win", name="mergeBtn")
@@ -3194,7 +3637,6 @@ def bag_merge(b):
         close_popups_until(b, "BagPanel")
         return False
     press(b, go, wait=1.5)
-    import tools
     # skill books ask once more (TipsLayer ConfirmPanel 您是否确定一键合成？); nothing merges until its 确定
     ask = b.p.call("Runtime.evaluate", expression=tools.CONFIRM_JS, returnByValue=True)["result"].get("value")
     if ask:
@@ -3473,7 +3915,6 @@ HQ_LEVEL_JS = """(() => {
 })()"""
 HQ_EVERY = 3600       # the bubble stays up while nothing can be researched
 GOLD_TECH = "310000"  # 金矿合成等级上限
-HQ_CORE = "330000"    # 作战指挥所 itself: the 单位等级 techs (BAG_PICK) cannot go past its level
 _hq_last = 0.0
 
 
@@ -3537,7 +3978,7 @@ def hq_tech(b):
             tried.clear()
         close_popups_until(b, "HeadquartersPanelOld")
     lv = b.p.call("Runtime.evaluate", expression=HQ_LEVEL_JS, returnByValue=True)["result"].get("value") or {}
-    unit_tech.update({k: v for k, v in lv.items() if k in BAG_PICK or k in BUILD_TECH or k in MERGE_TECHS or k == HQ_CORE})
+    unit_tech.update({k: v for k, v in lv.items() if k in BAG_PICK})
     json.dump(unit_tech, open(UNIT_TECH_FILE, "w"))
     log(f"hq tech: researched {done}, unit tech {unit_tech}")
     close_popups(b)
@@ -3564,6 +4005,7 @@ MINE_JS = """(() => {
   const lim = Number(((T.getTableDataById(N.DATACONFIG, '1051') || {}).value || '').split('|')[1]) || 0;
   const free = pc && pc._info ? Math.max(0, lim - (pc._info.todayRefreshNum || 0)) : 0;
   return {slots: c ? c.children.filter(k => k.activeInHierarchy).map(k => ({i: k.name, star: spec(k).star || 0, type: spec(k).type || 0,
+    level: spec(k).level || 0, yield: spec(k).collection || 0,
     open: k.getComponentsInChildren(cc.Label).some(l => l.node.activeInHierarchy && l.node.name === 'tips' && l.string === '点击开采')})) : [],
     nums, free};
 })()"""
@@ -3573,8 +4015,8 @@ MINE_FREE_JS = """(() => {
   const c = P && cc.director.getScene().getComponentsInChildren(P).find(x => x.node.activeInHierarchy);
   return !!(c && c.freeRefreshNode && c.freeRefreshNode.activeInHierarchy && !(c.diamondRefreshNode && c.diamondRefreshNode.active));
 })()"""
-MINE_GOOD_STAR = 4      # 探测 (free tries only) runs while no mine we can dig is this good: 5 stars dig twice what 2 do
-MINE_TYPE_ORDER = (2, 1, 3, 5, 4)   # same stars: 科技矿 (technology items) first, then 金矿, 雷神矿, 油田, 农田
+MINE_GOOD_STAR = 5      # 探测 (free tries only) runs while no mine we can dig is this good: 5 stars dig twice what 2 do
+MINE_TYPE_ORDER = (2, 1, 3, 5, 4)   # same yield: 科技矿 (technology items) first, then 金矿, 雷神矿, 油田, 农田
 
 
 def mine_probe(b, skipped):
@@ -3629,7 +4071,7 @@ MINE_KEEP_JS = """((names) => {
 
 def mine_cave(b):
     """次元矿洞 (BtnDimNode in the base): claim finished digs (btnReceive), then send heroes to every slot that shows
-    点击开采, the most stars first (then MINE_TYPE_ORDER): 自动布阵 → 派遣, while one of the cave's own dig queues (not
+    点击开采, the biggest yield first (level and stars, then MINE_TYPE_ORDER): 自动布阵 → 派遣, while one of the cave's own dig queues (not
     march queues) is free and digs are left today. Free. Before each dig, 探测 while none left idle has
     MINE_GOOD_STAR stars (mine_probe), with its free tries only: past them it costs 勋章 and is never pressed."""
     global _mine_last
@@ -3657,7 +4099,9 @@ def mine_cave(b):
     if helps:
         log(f"mine: asked the alliance for help on {helps} digs")
     v, skipped = None, set()
-    rank = lambda x: (-x["star"], MINE_TYPE_ORDER.index(x["type"]) if x["type"] in MINE_TYPE_ORDER else 9)
+    # the most a dig yields (mine_cave.collection) first: it grows with level more than with stars (6级2星 1200,
+    # 1级5星 600), and digs a day are capped (the player: high level and high stars)
+    rank = lambda x: (-x["yield"], -x["star"], MINE_TYPE_ORDER.index(x["type"]) if x["type"] in MINE_TYPE_ORDER else 9)
     for _ in range(5):
         v = b.p.call("Runtime.evaluate", expression=MINE_JS, returnByValue=True)["result"].get("value")
         if not v or any(n.startswith("0/") for n in v["nums"]):     # no free queue, or no digs left today
@@ -3924,6 +4368,8 @@ STORE_JS = """(() => {
 def store_prune(b, name, group):
     """Delete stored troops that will never find a partner, by tools.lone_levels with store and ground counted
     together; marching and just-trained ones stay. 编辑, tick them, 删除, 确定. Free."""
+    if not b.on("prune"):          # 设置 删除配不上对的兵和建筑, off by default: a rebuild costs a lot (the player)
+        return 0
     import tools
     kind = next(k for k, g in tools.STORE.items() if g == group)
     v = b.p.call("Runtime.evaluate", expression=STORE_JS, returnByValue=True)["result"].get("value")

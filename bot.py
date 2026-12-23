@@ -46,6 +46,7 @@ DIAMOND_JS = """(() => { const n = cc.find('UICanvas/MainUIWrapper');
   return l ? l.string.replace(/,/g, '') : null; })()"""
 CYCLE_REST = 600        # seconds between two rounds; the page's 立即执行全流程 starts one at once
 REST_GATHER_EVERY = 30      # seconds between looks for a gather team home, between rounds
+LIB_GATHER_EVERY = 120     # a 资料库 open, none of ours on it and its team not out: rest_gather runs gather this often
 MY_MARCHES_JS = """(() => { try { return Object.keys(__require('NWorldMapMarchModel').default.instance.myMarch || {}); }
   catch (e) { return null; } })()"""
 STEP_SECONDS = 180      # one step may not run longer than this
@@ -53,10 +54,10 @@ STUCK_RELOAD = 2        # rounds in a row that cannot get back to base before th
 GAME_LOAD_SECONDS = 120
 
 # names of "act:kind" jobs, shown in the page (BUTTON_JS) and in the notification when a job ends
-JOB_ACT_NAMES = {"merge": "合并", "build": "造8合1", "build4": "造4合1", "merge2": "合并两次", "train": "全部生产", "one": "造兵", "fill": "补齐",
+JOB_ACT_NAMES = {"merge": "合并", "merge2": "合并两次", "train": "全部生产", "one": "造兵", "fill": "补齐",
                  "clean": "合并整理", "expand": "扩建",
-                 "latest": "最新关", "prev": "上一关", "hunt5": "连续打野"}
-JOB_KIND_NAMES = {"all": "全部兵种", "island": "全岛", "rts": "精英挑战", "黑暗陆军": "陆军", "黑暗海军": "海军", "黑暗空军": "空军"}
+                 "hunt5": "连续打野", "rally5": "连续战锤"}
+JOB_KIND_NAMES = {"all": "全部兵种", "island": "全岛", "黑暗陆军": "陆军", "黑暗海军": "海军", "黑暗空军": "空军"}
 
 
 def job_label(job):
@@ -65,13 +66,12 @@ def job_label(job):
 
 
 # 设置 panel switches: (key, text, default); Bot.on reads them
-CFG_SWITCHES = [("train", "自动造兵", True), ("rts", "自动刷精英挑战上一关", True), ("hunt", "自动打同级黑暗军团", False), ("donate", "联盟捐金币", True),
-                ("gather", "自动采集", True), ("coin_box", "开金币砰砰宝箱", False)]
+CFG_SWITCHES = [("donate", "联盟捐金币", True),
+                ("gather", "自动采集", True), ("coin_box", "开金币砰砰宝箱", False),
+                ("prune", "删除配不上对的兵和建筑", False)]
 # 设置 panel rows: (key, text, default, min, max); tools.setting reads the values the page stores under these keys
 CFG_ROWS = [("金矿", "金矿最少", 10, 1, 99), ("兵工厂", "兵工厂最高级最少", 4, 1, 99), ("造船厂", "造船厂最高级最少", 4, 1, 99),
-            ("飞机厂", "飞机厂最高级最少", 4, 1, 99),
-            ("hunt_up", "打怪比我高几级", 5, 0, 10), ("hunt_keep", "打怪保留体力", 0, 0, 100),
-            ("hunt5_buy_max", "连续打野买体力最高价(钻)", 200, 0, 1000)]
+            ("飞机厂", "飞机厂最高级最少", 4, 1, 99)]
 # Pause button shown in the page header of the bot Chrome. It only flips localStorage.twbot_pause;
 # the bot reads that flag before every click. __twbotBeat is the bot's heartbeat for the label.
 BUTTON_JS = r"""
@@ -110,6 +110,7 @@ BUTTON_JS = r"""
   menuBtn.style.cssText = 'padding:6px 12px;border:0;border-radius:14px;font:bold 13px sans-serif;color:#fff;' +
     'cursor:pointer;background:#3b7dd8';
   const menu = document.createElement('div');
+  menu.dataset.twbotDrop = '1';     // cdp.Page hides it before a click of the bot's
   menu.style.cssText = 'display:none;position:absolute;top:34px;left:0;background:#fff;border-radius:10px;' +
     'box-shadow:0 4px 16px rgba(0,0,0,.25);padding:8px;flex-direction:column;gap:6px';
   menuBtn.onclick = () => { menu.style.display = menu.style.display === 'none' ? 'flex' : 'none'; };
@@ -117,14 +118,14 @@ BUTTON_JS = r"""
   wrap.style.cssText = 'position:relative';
   wrap.appendChild(menuBtn); wrap.appendChild(menu); jobs.appendChild(wrap);
   const NAMES = __JOB_ACT_NAMES__, KIND_NAMES = __JOB_KIND_NAMES__;
-  for (const [kind, acts] of [['金矿', 'mb'], ['兵工厂', 'mbof'], ['造船厂', 'mbof'], ['飞机厂', 'mbof'], ['战车', 'm'], ['船', 'm'], ['飞机', 'm'], ['all', 'mct'], ['island', 'e'], ['rts', 'lp'], ['黑暗陆军', 'h'], ['黑暗海军', 'h'], ['黑暗空军', 'h']]) {
+  for (const [kind, acts] of [['金矿', 'm'], ['兵工厂', 'mof'], ['造船厂', 'mof'], ['飞机厂', 'mof'], ['战车', 'm'], ['船', 'm'], ['飞机', 'm'], ['all', 'mct'], ['island', 'e'], ['黑暗陆军', 'h'], ['黑暗海军', 'h'], ['黑暗空军', 'h'], ['战锤', 'r']]) {
     const row = document.createElement('div');
     row.style.cssText = 'display:flex;gap:6px;align-items:center';
     const name = document.createElement('span');
     name.textContent = KIND_NAMES[kind] || kind;
     name.style.cssText = 'font:bold 13px sans-serif;color:#333;width:48px';
     row.appendChild(name);
-    for (const act of ['merge', 'build', 'one', 'fill', 'clean', 'train', 'expand', 'latest', 'prev', 'hunt5']) {
+    for (const act of ['merge', 'one', 'fill', 'clean', 'train', 'expand', 'hunt5', 'rally5']) {
       if (!acts.includes(act[0])) continue;
       const j = document.createElement('button');
       j.textContent = NAMES[act];
@@ -142,14 +143,58 @@ BUTTON_JS = r"""
     }
     menu.appendChild(row);
   }
+  // 岛屿透视: what each island of the current 岛屿大作战 layer holds. The server sends every island's content with
+  // the layer (UserData.IsleData); only 未知岛屿 is rolled when stepped on. Reads data, clicks nothing.
+  const isleOut = document.createElement('div');
+  isleOut.style.cssText = 'display:none;font:13px sans-serif;color:#333;line-height:1.6';
+  const isleRead = () => {
+    const D = __require('DataCenter').DATA.UserData.IsleData;
+    if (!D || !D.DataInited) return '先打开一次岛屿大作战';
+    const c = D.getCurrentChapter();
+    if (!c) return '没有进行中的岛屿';
+    const T = __require('TableManager').TABLE, L = __require('LocalManager').LOCAL;
+    const TN = __require('TableName').TableName, G = __require('GameTools').default;
+    const done = new Set(c.PathList.map(p => p.StageId + '/' + p.Pos));
+    const what = f => {
+      const r = f.Data;
+      if (!r) return '?';
+      if (r.type === 1 || r.type === 11)
+        return (r.type === 11 ? 'BOSS ' : '怪 ') + L.getText(r.name) + ' 战力 ' + G.GetLargeNumberShow(f.getFlagPower());
+      if (r.type === 3) {
+        const b = T.getTableDataById(TN.EFFECTBUFF, String(r.para1));
+        return '增益 ' + (b ? L.getText(b.string) + ' +' + G.getBuffValueShow(r.para2, b.value_type) : r.para1);
+      }
+      return { 2: '宝藏', 4: '要塞（回血）', 5: '<b style="color:#c0392b">未知岛屿（踩了才抽）</b>', 6: '陷阱', 7: '机油' }[r.type] || '类型 ' + r.type;
+    };
+    const hp = D.HpMax ? Math.round(D.HpCurr * 100 / D.HpMax) : 0;
+    return '<b>第 ' + (c.ChapterId - 10) + ' 层，血量 ' + hp + '%</b>（第 1 排在最下面，每排从左到右）<br>' +
+      c.StageList.map(st => (st.StageId === D.CurrStage ? '▶ ' : '') + '第 ' + (st.StageIndex + 1) + ' 排：' +
+        st.FlagList.map(f => what(f) + (done.has(st.StageId + '/' + f.Pos) ? '（走过）' : '')).join('　|　')).join('<br>');
+  };
+  const isleRow = document.createElement('div');
+  isleRow.style.cssText = 'display:flex;gap:6px;align-items:center';
+  const isleName = document.createElement('span');
+  isleName.textContent = '岛屿';
+  isleName.style.cssText = 'font:bold 13px sans-serif;color:#333;width:48px';
+  const isleBtn = document.createElement('button');
+  isleBtn.textContent = '透视';
+  isleBtn.style.cssText = 'padding:5px 10px;border:0;border-radius:12px;font:bold 13px sans-serif;color:#fff;' +
+    'cursor:pointer;white-space:nowrap;background:#2e9e6b';
+  isleBtn.onclick = () => {
+    try { isleOut.innerHTML = isleRead(); } catch (e) { isleOut.textContent = '读不到岛屿数据：' + e; }
+    isleOut.style.display = 'block';
+  };
+  isleRow.appendChild(isleName); isleRow.appendChild(isleBtn);
+  menu.appendChild(isleRow); menu.appendChild(isleOut);
   // 设置: the cycle's options, kept in localStorage.twbot_cfg as JSON; the bot reads them every heartbeat and
-  // tools.setting checks the numbers (the menu's 全部生产 trains even while 自动造兵 is off)
+  // tools.setting checks the numbers
   const cfgOf = () => { try { return JSON.parse(localStorage.twbot_cfg || '{}'); } catch (e) { return {}; } };
   const setBtn = document.createElement('button');
   setBtn.textContent = '设置 ▾';
   setBtn.style.cssText = 'padding:6px 12px;border:0;border-radius:14px;font:bold 13px sans-serif;color:#fff;' +
     'cursor:pointer;background:#5b6b7f';
   const panel = document.createElement('div');
+  panel.dataset.twbotDrop = '1';
   panel.style.cssText = 'display:none;position:absolute;top:34px;left:0;background:#fff;border-radius:10px;' +
     'box-shadow:0 4px 16px rgba(0,0,0,.25);padding:10px;flex-direction:column;gap:8px;font:bold 13px sans-serif;' +
     'color:#333;white-space:nowrap';
@@ -188,6 +233,7 @@ BUTTON_JS = r"""
   partBtn.textContent = '部件 ▾';
   partBtn.style.cssText = setBtn.style.cssText;
   const partPanel = document.createElement('div');
+  partPanel.dataset.twbotDrop = '1';
   partPanel.style.cssText = panel.style.cssText + ';font-weight:normal';
   const paintParts = () => {
     try {
@@ -213,6 +259,35 @@ BUTTON_JS = r"""
   const partWrap = document.createElement('div');
   partWrap.style.cssText = 'position:relative';
   partWrap.appendChild(partBtn); partWrap.appendChild(partPanel); jobs.appendChild(partWrap);
+  // 图纸: blueprint.js's plan (each building tech's next level: 图纸 and gold against the stock); read on open.
+  const bpBtn = document.createElement('button');
+  bpBtn.textContent = '图纸 ▾';
+  bpBtn.style.cssText = setBtn.style.cssText;
+  const bpPanel = document.createElement('div');
+  bpPanel.dataset.twbotDrop = '1';
+  bpPanel.style.cssText = panel.style.cssText + ';font-weight:normal';
+  const paintBp = () => {
+    try {
+      const { coin, rows } = __BLUEPRINT_PLAN_JS__;
+      const cell = 'padding:2px 8px;border-bottom:1px solid #eee';
+      const th = t => '<th style="' + cell + '">' + t + '</th>', td = t => '<td style="' + cell + '">' + t + '</td>';
+      bpPanel.innerHTML = '<div>持有金币 ' + coin + '</div><table style="border-collapse:collapse;margin-top:6px"><tr>' +
+        th('科技') + th('等级') + th('图纸 需要/持有') + th('金币') + th('前置') + '</tr>' + rows.map(r => r.max
+          ? '<tr>' + td(r.name) + td(r.lv) + td('满级') + td('') + td('') + '</tr>'
+          : '<tr>' + td(r.name) + td(r.lv + '→' + (r.lv + 1)) +
+            td(r.need + ' / ' + r.have + (r.run ? '，够 ' + r.run + ' 级' : '，差 ' + (r.need - r.have))) +
+            td(r.cost + (r.coinOk ? '' : '，不够')) + td(r.wait.length ? '先升 ' + r.wait.join('、') : '无') + '</tr>').join('') +
+        '</table>';
+    } catch (e) { bpPanel.textContent = '读不到图纸数据：' + e; }
+  };
+  bpBtn.onclick = () => {
+    const open = bpPanel.style.display === 'none';
+    if (open) paintBp();
+    bpPanel.style.display = open ? 'flex' : 'none';
+  };
+  const bpWrap = document.createElement('div');
+  bpWrap.style.cssText = 'position:relative';
+  bpWrap.appendChild(bpBtn); bpWrap.appendChild(bpPanel); jobs.appendChild(bpWrap);
   // the gold the 金矿 make a minute, the game's own figure (UserData.getPerSecondCoin), in the HUD's units
   const coin = document.createElement('span');
   coin.style.cssText = 'font:bold 13px sans-serif;color:#b8860b;margin-left:6px';
@@ -283,7 +358,8 @@ BUTTON_JS = r"""
     .replace("__JOB_KIND_NAMES__", json.dumps(JOB_KIND_NAMES, ensure_ascii=False)) \
     .replace("__CFG_ROWS__", json.dumps(CFG_ROWS, ensure_ascii=False)) \
     .replace("__CFG_SWITCHES__", json.dumps(CFG_SWITCHES, ensure_ascii=False)) \
-    .replace("__PARTS_PLAN_JS__", open(os.path.join(D, "parts.js")).read())
+    .replace("__PARTS_PLAN_JS__", open(os.path.join(D, "parts.js")).read()) \
+    .replace("__BLUEPRINT_PLAN_JS__", open(os.path.join(D, "blueprint.js")).read())
 # an open page keeps its buttons until BUTTON_JS changes: the version is the script's hash, so a bot restart with
 # a changed menu replaces them without a page reload
 BUTTON_VER = hashlib.sha1(BUTTON_JS.encode()).hexdigest()[:12]
@@ -291,7 +367,7 @@ BUTTON_JS = BUTTON_JS.replace("__BUTTON_VER__", BUTTON_VER)
 
 
 class Bot:
-    spent = 0       # diamonds the running step spent as the player allowed (寻宝行会, 连续打野's 体力), see watch_diamonds
+    spent = 0       # diamonds the running step spent as the player allowed (寻宝行会, 连续打野's and 连续战锤's 体力), see watch_diamonds
 
     def __init__(self):
         self.p = Page()
@@ -351,16 +427,26 @@ class Bot:
         """Between rounds, every REST_GATHER_EVERY: a gather team (大郎, 粮食队) whose march is no longer out is sent
         again at once (gather), not at the next round (the player: a team home waits for nothing). Marches and queues
         read from the game's data, so the home island stays as it is while gather would send no team (自动采集 off, a
-        radar task waiting, no queue free, the queue cap, FOOD_QUEUES)."""
+        radar task waiting, no queue free, the queue cap, FOOD_QUEUES). An open 资料库 none of ours is on runs gather
+        every LIB_GATHER_EVERY with FOOD_QUEUES queues or more, free or not, radar task or not, unless the team
+        library_team picks is out (it is left alone while it gathers): gather frees a queue for it (library_first)."""
         import scene
         if time.time() - getattr(self, "_rest_gather_last", 0) < REST_GATHER_EVERY:
             return
         self._rest_gather_last = time.time()
-        if not self.on("gather") or scene._radar_waiting:
+        if not self.on("gather"):
             return
         out = self.p.call("Runtime.evaluate", expression=MY_MARCHES_JS, returnByValue=True)["result"].get("value")
         q = self.p.call("Runtime.evaluate", expression=scene.MARCH_DATA_JS, returnByValue=True)["result"].get("value")
-        if out is None or not q or q[0] >= q[1]:
+        lib = self.p.call("Runtime.evaluate", expression=scene.LIBRARY_JS, returnByValue=True)["result"].get("value")
+        team = lib and not lib[2] and q and q[1] >= scene.FOOD_QUEUES and scene.library_team(self)
+        if team and (out is None or scene.team_ids().get(team) not in out):    # an open 资料库 first: gather recalls for it
+            if time.time() - getattr(self, "_lib_gather_last", 0) >= LIB_GATHER_EVERY:
+                self._lib_gather_last = time.time()
+                self.run_step("rest gather", lambda: scene.gather(self))
+                scene.close_popups(self)
+            return
+        if scene._radar_waiting or out is None or not q or q[0] >= q[1]:
             return
         ids = scene.team_ids()
         if sum(ids.get(t) in out for t in scene.CAPPED_TEAMS) >= q[1] - 1:    # one queue stays for 主力, as in gather
@@ -394,6 +480,7 @@ class Bot:
         while True:
             time.sleep(2)
             paused = self.browser_paused()
+            page_alive()            # held, not stuck: stall_watch leaves it
             if what == "job":
                 if self.job_stop:
                     raise Paused()
@@ -456,7 +543,7 @@ class Bot:
         return int(v) if v and v.isdigit() else None
 
     def watch_diamonds(self, name, before):
-        """Diamonds are spent only where the player allowed it (寻宝行会, 连续打野's 体力, counted in self.spent): a step that lowered
+        """Diamonds are spent only where the player allowed it (寻宝行会, 连续打野's and 连续战锤's 体力, counted in self.spent): a step that lowered
         them by more pauses the bot for a person to look."""
         after = self.diamonds()
         spent, self.spent = self.spent, 0
@@ -488,12 +575,6 @@ class Bot:
         v = getattr(self, "cfg", {}).get(key)
         return bool(v) if isinstance(v, int) else next(d for k, _, d in CFG_SWITCHES if k == key)
 
-    def train_all(self):
-        """The cycle's training; none while 自动造兵 is switched off (the island has no room for more troops)."""
-        import tools
-        if self.on("train"):
-            tools.train_all(self)
-
     def cycle(self):
         import scene, tools
         if not scene.close_popups(self):
@@ -504,18 +585,17 @@ class Bot:
         self.step_times, t0 = [], time.time()
         # 智能训练 first: its 2 minutes are spent at once, not after a long round (the player)
         self.run_step("smart train", lambda: tools.smart_train(self), seconds=600)   # 2 min of taps, then one unit per capped factory
-        # first thing after a start, then hourly; one more step's time past the budget for the closing train_all
+        # first thing after a start, then hourly
         self.run_step("expand", self.expand, seconds=tools.EXPAND_BUDGET + STEP_SECONDS)
-        for name, fn in (("collect", scene.collect), ("tasks", scene.claim_tasks), ("bounty", scene.bounty), ("rally", scene.auto_rally), ("radar", scene.radar), ("gather", scene.gather), ("castle cos", scene.castle_cos), ("hunt", scene.hunt), ("truck", scene.truck), ("treasure", scene.treasure_shop), ("mine", scene.mine_cave), ("adventure", scene.adventure), ("rts", scene.rts_farm),
-                         ("red dots", scene.red_dot_sweep), ("hero recruit", scene.hero_recruit), ("hero upstar", scene.hero_upstar), ("talent", scene.talent), ("counter", scene.counter_study),
+        for name, fn in (("collect", scene.collect), ("tasks", scene.claim_tasks), ("bounty", scene.bounty), ("rally", scene.auto_rally), ("radar", scene.radar), ("tower", scene.launch_tower), ("gather", scene.gather), ("castle cos", scene.castle_cos), ("hammer", scene.hammer), ("truck", scene.truck), ("deep sea", scene.deep_sea), ("treasure", scene.treasure_shop), ("mine", scene.mine_cave), ("adventure", scene.adventure),
+                         ("red dots", scene.red_dot_sweep), ("hero recruit", scene.hero_recruit), ("hero upstar", scene.hero_upstar), ("talent", scene.talent), ("formation", scene.formation), ("counter", scene.counter_study),
                          ("alliance", scene.alliance), ("chat reward", scene.chat_reward), ("ruin item", scene.ruin_item), ("donate", scene.alliance_donate), ("build donate", scene.alliance_build_donate), ("mecha donate", scene.mecha_free_donate), ("mail", scene.mail),
                          ("parts", scene.make_parts), ("element", scene.element_up),
                          ("bag", scene.use_bag_items),      # after alliance gifts and mail and the parts made, which fill the bag
                          ("strengthen", scene.strengthen),  # after the bag merged parts
                          ("merge", lambda b: b.merge_all()), ("hq tech", scene.hq_tech), ("hero skills", scene.hero_skills), ("card", scene.card_watch),
-                         ("train", lambda b: b.train_all()), ("airdrop", scene.secret_airdrop)):
-            self.run_step(name, lambda f=fn: f(self), seconds=scene.RTS_SECONDS if fn is scene.rts_farm
-                          else tools.MERGE_REFILL_BUDGET + STEP_SECONDS if name == "merge" else STEP_SECONDS)
+                         ("airdrop", scene.secret_airdrop)):
+            self.run_step(name, lambda f=fn: f(self), seconds=STEP_SECONDS + {"merge": tools.MERGE_REFILL_BUDGET, "tower": scene.TOWER_RECALL_WAIT}.get(name, 0))
         slow = ", ".join(f"{n} {t}s" for n, t in self.step_times if t >= 3)
         log(f"round: {round(time.time() - t0)}s ({slow})")
 
@@ -572,14 +652,68 @@ class Bot:
         tools.expand(self)
 
 
+DEAD_PAGE = 180     # seconds of no answer from the game page (hung, crashed, Chrome closed) before Chrome restarts
+_dead_since = None
+
+
+def restart_chrome():
+    """Chrome (this bot's profile only) is killed and started again by ./tw chrome, which waits for the game to load."""
+    import subprocess
+    subprocess.run(["pkill", "-f", "--", f"--user-data-dir={D}/chrome-profile"])
+    time.sleep(5)
+    subprocess.run([os.path.join(D, "tw"), "chrome"])
+
+
+def page_failed():
+    """The page did not answer: after DEAD_PAGE of that, Chrome restarts; the pause switch lives in the page's
+    localStorage and stays as it was."""
+    global _dead_since
+    now = time.time()
+    if _dead_since is None:
+        _dead_since = now
+    elif now - _dead_since >= DEAD_PAGE:
+        log(f"page dead for {int(now - _dead_since)}s, restarting Chrome")
+        restart_chrome()
+        _dead_since = None
+
+
+def page_alive():
+    global _dead_since, _beat
+    _dead_since = None
+    _beat = time.time()
+
+
+STALL = 1800        # seconds with neither a log line nor a loop pass: the process is stuck, Chrome and the bot restart
+_beat = time.time()
+
+
+def stall_watch():
+    """A thread: when the main loop hangs (a call that never returns) nothing else notices. With no log line and no
+    loop pass (paused ones count) for STALL, Chrome is restarted and this process replaces itself with a fresh one."""
+    import sys
+    log_file = os.path.join(D, "bot.log")
+    while True:
+        time.sleep(60)
+        last = max(_beat, os.path.getmtime(log_file) if os.path.exists(log_file) else 0)
+        if time.time() - last < STALL:
+            continue
+        log(f"no log and no loop pass for {int(time.time() - last)}s, restarting Chrome and the bot")
+        restart_chrome()
+        os.execv(sys.executable, [sys.executable, os.path.abspath(__file__), *sys.argv[1:]])
+
+
 if __name__ == "__main__":
     import sys
     once = "--once" in sys.argv
+    if not once:
+        import threading
+        threading.Thread(target=stall_watch, daemon=True).start()
     bot = None
     while True:
         try:
             bot = bot or Bot()
             paused = bot.browser_paused() or os.path.exists(PAUSE)
+            page_alive()
             if bot.job:
                 bot.run_job()
                 continue
@@ -599,6 +733,7 @@ if __name__ == "__main__":
         except Exception as e:
             log(f"error: {e!r}")
             bot = None              # reconnect next round (Chrome restarted, tab reloaded)
+            page_failed()
             time.sleep(10)
         if once:
             break
@@ -609,6 +744,7 @@ if __name__ == "__main__":
             try:
                 bot = bot or Bot()      # after an error: reconnect here, so page jobs do not wait out the rest
                 paused = bot.browser_paused() or os.path.exists(PAUSE)
+                page_alive()
                 bot.show_next(rest_until)
                 if bot.job or bot.full_now:
                     break
@@ -622,3 +758,4 @@ if __name__ == "__main__":
             except Exception as e:
                 log(f"rest error: {e!r}")
                 bot = None
+                page_failed()

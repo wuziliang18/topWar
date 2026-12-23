@@ -4,6 +4,7 @@ import base64, itertools, json, sys, time, urllib.request
 import websocket
 
 PORT = 9333
+HIDE_DROPS_JS = "document.querySelectorAll('[data-twbot-drop]').forEach(e => e.style.display = 'none')"
 
 
 class Page:
@@ -14,6 +15,12 @@ class Page:
         self.ids = itertools.count(1)
 
     def call(self, method, **params):
+        if method == "Input.dispatchMouseEvent" and params.get("type") == "mousePressed":
+            # an open 设置/建筑工具/部件/图纸 dropdown of the page's bar would take the click (and flip a switch)
+            self.send("Runtime.evaluate", expression=HIDE_DROPS_JS)
+        return self.send(method, **params)
+
+    def send(self, method, **params):
         i = next(self.ids)
         self.ws.send(json.dumps({"id": i, "method": method, "params": params}))
         while True:

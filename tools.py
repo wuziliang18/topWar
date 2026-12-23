@@ -756,6 +756,8 @@ def prune_singles(b, kind):
     """Delete a 金矿 alone on a level under the build level (a 4-into-1 batch's less 2): nothing can ever pair with
     it, and PRUNE_GAP or more under the best. One at or above the build level is raised by fill_single instead.
     Only while the kind keeps its minimum (设置) without it."""
+    if not b.on("prune"):          # 设置 删除配不上对的兵和建筑, off by default: a rebuild costs a lot (the player)
+        return 0
     items = buildings(b, kind)
     count = Counter(i["level"] for i in items)
     top = max(count, default=0)
@@ -785,6 +787,8 @@ def prune_factories(b, kind):
     """Delete the idle factories under the kind's best level once its minimum (设置) stand on it, and only those
     with no partner on their level (training ones count) and PRUNE_GAP or more under the best: a lone one trains
     troops that never pair with the best ones. A pair stays and merges up, past the minimum if so."""
+    if not b.on("prune"):          # 设置 删除配不上对的兵和建筑, off by default: a rebuild costs a lot (the player)
+        return 0
     fs = buildings(b, kind)
     count = Counter(i["level"] for i in fs)
     top = max(count, default=0)
@@ -813,6 +817,8 @@ def lone_levels(levels, floor, gap=PRUNE_GAP):
 
 def prune(b, kind):
     """Delete units on the ground that will never find a partner (lone_levels)."""
+    if not b.on("prune"):          # 设置 删除配不上对的兵和建筑, off by default: a rebuild costs a lot (the player)
+        return 0
     units = buildings(b, kind)
     made = [i["level"] for i in buildings(b, FACTORY[kind])]
     if not units or not made:
@@ -1014,24 +1020,6 @@ def build_batch(b, kind, n):
     return new
 
 
-def build_kind(b, kind, rounds=2, batch=4):
-    """Build 4 and merge them into 1, twice, then merge the two results: 8 into 1 with at most 4 new ones on the
-    ground at a time. Stops wherever the game refuses a merge (tech cap) or runs out of space."""
-    results = set()
-    for _ in range(rounds):
-        new = build_batch(b, kind, batch)
-        if not new:
-            break
-        merge_kind(b, kind, only=new)       # narrows new to the ids still standing
-        if len(new) > 1:                    # this batch did not end as one: another batch would only add more to find
-            log(f"tools: build {kind}: {len(new)} of the batch left unmerged, not building more")
-            break
-        results |= new
-    if len(results) > 1:
-        merge_kind(b, kind, only=results)
-
-
-
 # ---- 扩建: merge up, keep each kind at its 设置 minimum ----
 
 UPGRADE = ("金矿", *FACTORY.values())
@@ -1044,7 +1032,7 @@ def setting(b, key):
     return v if isinstance(v, int) and low <= v <= top else default
 
 
-EXPAND_BUDGET = 1500        # seconds after which expand starts no new part; its closing train_all still runs
+EXPAND_BUDGET = 1500        # seconds after which expand starts no new part
 
 
 def expand(b, budget=EXPAND_BUDGET):
@@ -1052,15 +1040,13 @@ def expand(b, budget=EXPAND_BUDGET):
     1. troops merge first, in the 车库/船坞/机场
     2. 金矿 up to its best level and at least its minimum, factories up to their minimum on their best level and the
        lower ones deleted: upgrade_kind
-    3. train every kind (none while 自动造兵 is off)
-    More 金矿 (造8合1) is left to the page's button; the player lays the island out by hand.
+    The player lays the island out by hand.
     Gold only."""
     end = time.time() + budget
     scene.store_merge(b)
     for kind in UPGRADE:
         if time.time() < end:
             upgrade_kind(b, kind, end)
-    b.train_all()                       # none while 自动造兵 is off in the page
 
 
 def mines_ready(b, levels=None):
@@ -1086,6 +1072,14 @@ def upgrade_kind(b, kind, end):
         if kind in TRAINS:
             return top_after_merges(levels) >= setting(b, kind)
         return mines_ready(b, levels)
+    if kind not in TRAINS and mines_ready(b):
+        # only the best 10 pay (setting): once they stand, the rest only merge, nothing is built for them (the player:
+        # gold is short)
+        merge_kind(b, kind)
+        if mines_ready(b):
+            trim_mines(b)
+            return log(f"tools: upgrade {kind}: {setting(b, kind)} on the best level, merge only: "
+                       f"{sorted(Counter(i['level'] for i in buildings(b, kind)).items())}")
     while True:     # ends on the deadline, when nothing changes, or when done
         before = sorted(i["level"] for i in buildings(b, kind))
         merge_kind(b, kind)
@@ -1098,25 +1092,65 @@ def upgrade_kind(b, kind, end):
         if after == before or done(after):
             break
     if kind in TRAINS:
+        raise_low(b, kind)
         prune_factories(b, kind)
     else:
         prune_singles(b, kind)
+        if mines_ready(b):
+            trim_mines(b)
     log(f"tools: upgrade {kind}: {sorted(Counter(i['level'] for i in buildings(b, kind)).items())}")
+
+
+def trim_mines(b):
+    """金矿 are exactly their minimum (设置, 10) on the best level and nothing else (the player): only the best 10
+    pay, so once they stand the lower ones and any past the minimum on the best level are deleted, before a lower
+    pair merges up into an 11th."""
+    items = buildings(b, "金矿")
+    top = max((i["level"] for i in items), default=0)
+    best = [i for i in items if i["level"] == top]
+    doomed = [i for i in items if i["level"] < top] + best[setting(b, "金矿"):]
+    gone = sum(1 for i in doomed if delete_building(b, "金矿", i))
+    if doomed:
+        log(f"tools: trim 金矿: deleted {gone} of {sorted(i['level'] for i in doomed)}, keeping "
+            f"{setting(b, '金矿')} at lv{top}")
+
+
+def raise_low(b, kind, rounds=8):
+    """No factory under its merge cap less one (the player: 60 with the cap at 61): a pair merges, a lone one is
+    raised by new batches (fill_single), and one under the build level, which no batch can reach, is deleted.
+    Runs past the expand deadline: an unfinished batch left behind trains low troops. Training ones wait."""
+    floor = load_caps().get(kind, 0) - 1
+    for _ in range(rounds):
+        merge_kind(b, kind)
+        items = buildings(b, kind)
+        low = [i for i in items if i["level"] < floor]
+        if not low:
+            return
+        before = sorted(i["level"] for i in items)
+        count = Counter(i["level"] for i in items)
+        dead = [i for i in low if i["level"] < new_level(kind) and count[i["level"]] == 1 and free(kind, i)]
+        gone = sum(1 for i in dead if delete_building(b, kind, i))
+        if dead:
+            log(f"tools: {kind} under lv{floor}: deleted {gone} of {[i['level'] for i in dead]}, under the build "
+                f"level lv{new_level(kind)}")
+        fill_single(b, kind, rounds=6)
+        if sorted(i["level"] for i in buildings(b, kind)) == before:
+            break
+    left = sorted(i["level"] for i in buildings(b, kind) if i["level"] < floor)
+    if left:
+        log(f"tools: {kind} still under lv{floor}: {left}")
 
 
 MERGE_REFILL_BUDGET = 300   # seconds 一键合并 may spend building factories back; expand finishes what is left
 
 
 def merge_down(b):
-    """Merge every pair of each building kind up to its tech cap. Once 金矿 are done (mines_ready), factories are
-    built back to their minimum on their best level right away (upgrade_kind): fewer of them train fewer troops.
-    金矿 wait for expand."""
+    """Merge every pair of each building kind up to its tech cap, then build each back to its minimum on its best level
+    right away (upgrade_kind): a raised cap halves the best level's count (10 金矿 of 60 into 5 of 61), and the player
+    wants it filled at once, not at the next hourly expand. Factories still wait for 金矿 (mines_ready)."""
     end = time.time() + MERGE_REFILL_BUDGET
     for kind in UPGRADE:
-        if kind in TRAINS:
-            upgrade_kind(b, kind, end)
-        else:
-            merge_kind(b, kind)
+        upgrade_kind(b, kind, end)
 
 
 def merge_all(b):
@@ -1138,7 +1172,6 @@ JOBS = {f"merge:{k}": (lambda b, k=k: merge_building(b, k)) for k in BUILDABLE}
 JOBS.update({f"merge:{k}": (lambda b, k=k: merge_troops(b, (k,))) for k in FACTORY})
 JOBS["clean:all"] = lambda b: merge_troops(b, tuple(FACTORY))
 JOBS["merge:all"] = merge_all
-JOBS.update({f"build:{k}": (lambda b, k=k: build_kind(b, k)) for k in BUILDABLE})
 JOBS["train:all"] = train_all
 JOBS.update({f"one:{k}": (lambda b, k=k: train_top(b, k)) for k in FACTORY.values()})
 
@@ -1154,10 +1187,8 @@ def fill_kind(b, kind):
 
 JOBS.update({f"fill:{k}": (lambda b, k=k: fill_kind(b, k)) for k in UPGRADE})
 JOBS["expand:island"] = expand
-JOBS["latest:rts"] = lambda b: scene.rts_play(b, "latest")
 JOBS.update({f"hunt5:{k}": (lambda b, k=k: scene.hunt5(b, k)) for k in scene.HUNT_TYPES})   # 打野模式 till 停止
-JOBS["prev:rts"] = lambda b: scene.rts_play(b, "prev")
-JOBS.update({f"build4:{k}": (lambda b, k=k: build_kind(b, k, rounds=1)) for k in BUILDABLE})    # 4 into 1
+JOBS["rally5:战锤"] = scene.rally5      # 连续战锤 till 停止
 JOBS.update({f"merge2:{k}": (lambda b, k=k: merge_kind(b, k, limit=2)) for k in KINDS})        # two merges only
 
 
